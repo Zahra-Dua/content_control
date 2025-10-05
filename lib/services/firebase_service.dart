@@ -1,6 +1,9 @@
+// Firebase service is temporarily disabled
+// Uncomment when Firebase is enabled in pubspec.yaml
+
+/*
 import 'dart:convert';
-import 'package:firebase_database/firebase_database.dart';
-import '../models/visited_url.dart';
+import '../features/url_tracking/models/visited_url.dart';
 
 class FirebaseService {
   static final FirebaseService _instance = FirebaseService._internal();
@@ -219,3 +222,4 @@ class FirebaseService {
     });
   }
 }
+*/

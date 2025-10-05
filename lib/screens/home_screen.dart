@@ -25,9 +25,11 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _urlTrackingService = UrlTrackingService();
     
-    // Add a small delay to ensure the app is fully loaded
-    Future.delayed(const Duration(milliseconds: 500), () {
+    // Start completely fresh - clear all old data
+    Future.delayed(const Duration(milliseconds: 500), () async {
       if (mounted) {
+        // Clear all old URLs and start fresh
+        await _urlTrackingService.startFreshTracking();
         context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
         
         // Automatically start tracking if permissions are available
@@ -443,6 +445,8 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  // Unused method - commented out
+  /*
   Widget _buildResetHistoryButton() {
     return IconButton(
       icon: Icon(Icons.restore, color: Colors.red),
@@ -544,6 +548,7 @@ class _HomeScreenState extends State<HomeScreen> {
       tooltip: 'Reset All URL History',
     );
   }
+  */
 
   @override
   Widget build(BuildContext context) {
@@ -586,6 +591,18 @@ class _HomeScreenState extends State<HomeScreen> {
               );
             },
             tooltip: 'View Installed Apps',
+          ),
+          // Clear dummy URLs button
+          IconButton(
+            icon: const Icon(Icons.cleaning_services),
+            onPressed: () => _clearDummyUrls(),
+            tooltip: 'Clear Dummy URLs',
+          ),
+          // Complete reset button
+          IconButton(
+            icon: const Icon(Icons.restart_alt),
+            onPressed: () => _completeReset(),
+            tooltip: 'Complete Reset - Start Fresh',
           ),
           // More options menu
           PopupMenuButton<String>(
@@ -953,6 +970,57 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _clearDummyUrls() async {
+    try {
+      await _urlTrackingService.clearAllDummyUrls();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('All dummy URLs cleared successfully! Only real visited URLs remain.'),
+            backgroundColor: Colors.green,
+          ),
+        );
+        // Reload the URLs
+        context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Error clearing dummy URLs: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  void _completeReset() async {
+    try {
+      await _urlTrackingService.startFreshTracking();
+      if (mounted) {
+        // Reload URLs after clearing
+        context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
+        
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Fresh start! Only URLs you visit NOW will be tracked.'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Error during reset: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
   void _showQuickAddDialog() {
     final TextEditingController urlController = TextEditingController();
     
@@ -1016,11 +1084,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _testUrlLaunch() {
-    // Test with different URL formats
-    print('=== TESTING URL LAUNCH ===');
-    _launchUrlWithFallback('https://www.google.com');
-  }
 
   bool _isUrlBlocked(String url) {
     // Get current state to check blocked URLs

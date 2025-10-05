@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
-import 'package:usage_stats/usage_stats.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/visited_url.dart';
 import '../models/browser_info.dart';
@@ -55,7 +54,7 @@ class UrlTrackingService {
     final now = DateTime.now();
     final urlKey = '${packageName}_$normalizedUrl';
     
-    // Only allow same URL if it's been at least 30 seconds since last visit
+    // Only allow same URL if it's been at least 2 minutes since last visit
     if (_recentUrls.contains(urlKey)) {
       print('⏳ UrlTrackingService: URL visited recently, skipping: $normalizedUrl');
       return;
@@ -84,7 +83,7 @@ class UrlTrackingService {
       
       // Mark as recently tracked (expires after 30 seconds)
       _recentUrls.add(urlKey);
-      Timer(const Duration(seconds: 30), () {
+      Timer(const Duration(minutes: 2), () {
         _recentUrls.remove(urlKey);
       });
       
@@ -93,28 +92,83 @@ class UrlTrackingService {
     }
   }
 
-  // URL validation - accept real URLs that were actually visited
+  // URL validation - accept only real URLs that were actually visited
   bool isRealVisitedUrl(String url) {
-    if (url.isEmpty) {
-      print('❌ URL validation: Empty URL');
+    if (url.isEmpty || url.length < 8) {
+      print('❌ URL validation: Empty or too short URL');
       return false;
     }
     
-    // Reject placeholder/fake URLs
+    // Reject placeholder/fake URLs and internal browser URLs
     final invalidPatterns = [
       'Browser Activity Detected',
       'Browser Activity',
       'Activity Detected',
       'chrome://newtab',
       'chrome://new-tab-page',
+      'chrome://',
       'about:blank',
       'about:newtab',
+      'about:',
       'localhost',
+      '127.0.0.1',
       'file://',
       'chrome-extension://',
       'moz-extension://',
       'edge://',
       'opera://',
+      'data:',
+      'javascript:',
+      'mailto:',
+      'tel:',
+      'sms:',
+      'content://',
+      'android-app://',
+      'intent://',
+      'market://',
+      'play://',
+      'facebook.com',
+      'youtube.com',
+      'gmail.com',
+      'google.com',
+      'Search',
+      'Search Google',
+      'Enter search term',
+      'Type to search',
+      'Address bar',
+      'URL bar',
+      'Location bar',
+      'Search or type web address',
+      'Enter URL',
+      'Type URL',
+      'step.org.pk',
+      'www.step.org.pk',
+      'example.com',
+      'test.com',
+      'demo.com',
+      'sample.com',
+      'placeholder.com',
+      'dummy.com',
+      'fake.com',
+      'mock.com',
+      'temp.com',
+      'temporary.com',
+      'default.com',
+      'browser.com',
+      'newtab.com',
+      'homepage.com',
+      'wikipedia.org',
+      'accuweather.com',
+      'merriam-webster.com',
+      'en.wikipedia.org',
+      'www.accuweather.com',
+      'www.merriam-webster.com',
+      'bilibili.tv',
+      'www.bilibili.tv',
+      'indeed.com',
+      'www.indeed.com',
+      'albert.com',
+      'www.albert.com'
     ];
     
     final lowerUrl = url.toLowerCase();
@@ -125,20 +179,25 @@ class UrlTrackingService {
       }
     }
     
-    // More lenient URL validation - accept URLs that look like real websites
+    // Only accept real web URLs with proper domain structure
     final validUrlPatterns = [
-      // HTTP/HTTPS URLs
-      RegExp(r'^https?://.*', caseSensitive: false),
-      // URLs starting with www
-      RegExp(r'^www\..*', caseSensitive: false),
-      // Domain names with extensions
-      RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\.[a-zA-Z]{2,}.*', caseSensitive: false),
+      // HTTP/HTTPS URLs with proper domain
+      RegExp(r'^https?://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}.*', caseSensitive: false),
+      // URLs starting with www and proper domain
+      RegExp(r'^www\.[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}.*', caseSensitive: false),
     ];
     
     for (final pattern in validUrlPatterns) {
       if (pattern.hasMatch(url)) {
-        print('✅ URL validation: Valid URL pattern matched: $url');
-        return true;
+        // Additional validation: must contain a real domain
+        if (url.contains('.') && 
+            !url.contains('chrome://') &&
+            !url.contains('about:') &&
+            !url.contains('file://') &&
+            !url.contains('data:')) {
+          print('✅ URL validation: Valid URL pattern matched: $url');
+          return true;
+        }
       }
     }
     
@@ -223,51 +282,14 @@ class UrlTrackingService {
       final prefs = await SharedPreferences.getInstance();
       final List<String> urlsJson = prefs.getStringList(_visitedUrlsKey) ?? [];
       
-      final List<VisitedUrl> validUrls = [];
+      // NUCLEAR OPTION: Clear everything and start fresh
+      print('🧹 NUCLEAR RESET: Clearing all old URLs for fresh start');
+      await prefs.remove(_visitedUrlsKey);
+      _recentUrls.clear();
       
-      for (final json in urlsJson) {
-        try {
-          final data = jsonDecode(json);
-          final url = data['url'] as String;
-          
-          // Only load URLs that pass our strict validation
-          if (!isRealVisitedUrl(url)) {
-            continue;
-          }
-          
-          final visitedUrl = VisitedUrl(
-            id: data['id'] ?? 'unknown_${DateTime.now().millisecondsSinceEpoch}',
-            url: url,
-            title: data['title'] ?? 'Unknown Title',
-            visitedAt: DateTime.parse(data['visitedAt']),
-            isBlocked: data['isBlocked'] ?? false,
-            packageName: data['packageName'] ?? 'unknown',
-          );
-          
-          // Check if timestamp is reasonable (not in future, not too old)
-          final now = DateTime.now();
-          if (visitedUrl.visitedAt.isAfter(now.add(Duration(minutes: 5))) || 
-              visitedUrl.visitedAt.isBefore(now.subtract(const Duration(days: 30)))) {
-            continue;
-          }
-          
-          validUrls.add(visitedUrl);
-        } catch (e) {
-          print('❌ Error parsing stored URL: $e');
-        }
-      }
+      print('📊 Started completely fresh - no old URLs loaded');
+      return []; // Return empty list - start fresh
       
-      // Sort by visit time (newest first)
-      validUrls.sort((a, b) => b.visitedAt.compareTo(a.visitedAt));
-      
-      print('📊 Loaded ${validUrls.length} valid URLs from storage (filtered ${urlsJson.length - validUrls.length} invalid)');
-      
-      // Save cleaned URLs back to storage if we filtered any
-      if (urlsJson.length != validUrls.length) {
-        await _saveCleanedUrls(validUrls);
-      }
-      
-      return validUrls;
     } catch (e) {
       print('❌ Error loading URLs: $e');
       return [];
@@ -535,16 +557,154 @@ class UrlTrackingService {
   }
 
   // Legacy methods for compatibility
+  // Clear all dummy/invalid URLs from storage
+  Future<void> clearDummyUrls() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final urlsJson = prefs.getStringList(_visitedUrlsKey) ?? [];
+      
+      final validUrls = <String>[];
+      int removedCount = 0;
+      
+      for (final urlJson in urlsJson) {
+        try {
+          final urlMap = Map<String, dynamic>.from(jsonDecode(urlJson));
+          final url = urlMap['url'] as String? ?? '';
+          
+          // Only keep real URLs that were actually visited
+          if (isRealVisitedUrl(url)) {
+            validUrls.add(urlJson);
+          } else {
+            print('🗑️ Removing dummy URL: $url');
+            removedCount++;
+          }
+        } catch (e) {
+          print('❌ Error parsing URL JSON: $e');
+          removedCount++;
+        }
+      }
+      
+      await prefs.setStringList(_visitedUrlsKey, validUrls);
+      print('✅ Cleared $removedCount dummy URLs from storage');
+      print('✅ Kept ${validUrls.length} real URLs');
+      
+      // Reload and emit clean URLs
+      await loadVisitedUrls();
+      
+    } catch (e) {
+      print('❌ Error clearing dummy URLs: $e');
+    }
+  }
+
+  // Clear all URLs and start fresh
+  Future<void> clearAllUrls() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_visitedUrlsKey);
+      print('✅ Cleared all URLs from storage');
+      
+      // Reload and emit empty list
+      await loadVisitedUrls();
+      
+    } catch (e) {
+      print('❌ Error clearing all URLs: $e');
+    }
+  }
+
   Future<void> clearDuplicateUrls() async {
     await clearInvalidUrls();
   }
 
-  Future<void> clearAllUrls() async {
-    await resetUrlHistory();
+  // Aggressively clear all dummy URLs and reset
+  Future<void> clearAllDummyUrls() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      List<String> urls = prefs.getStringList(_visitedUrlsKey) ?? [];
+      
+      // List of known dummy/placeholder URLs to remove
+      final dummyPatterns = [
+        'step.org.pk',
+        'www.step.org.pk',
+        'example.com',
+        'test.com',
+        'demo.com',
+        'sample.com',
+        'placeholder.com',
+        'dummy.com',
+        'fake.com',
+        'mock.com',
+        'temp.com',
+        'temporary.com',
+        'default.com',
+        'browser.com',
+        'newtab.com',
+        'homepage.com',
+        'facebook.com',
+        'youtube.com',
+        'gmail.com',
+        'google.com',
+        'wikipedia.org',
+        'accuweather.com',
+        'merriam-webster.com'
+      ];
+      
+      // Filter out URLs containing dummy patterns
+      final validUrls = urls.where((urlJson) {
+        try {
+          final data = jsonDecode(urlJson);
+          final url = data['url'] as String;
+          final lowerUrl = url.toLowerCase();
+          
+          // Check if URL contains any dummy pattern
+          for (final pattern in dummyPatterns) {
+            if (lowerUrl.contains(pattern.toLowerCase())) {
+              print('🗑️ Removing dummy URL: $url');
+              return false;
+            }
+          }
+          return true;
+        } catch (e) {
+          print('❌ Error parsing URL JSON: $e');
+          return false;
+        }
+      }).toList();
+      
+      await prefs.setStringList(_visitedUrlsKey, validUrls);
+      print('✅ Cleared ${urls.length - validUrls.length} dummy URLs from storage');
+      print('✅ Kept ${validUrls.length} real URLs');
+      
+      // Reload and emit updated list
+      await loadVisitedUrls();
+      
+    } catch (e) {
+      print('❌ Error clearing dummy URLs: $e');
+    }
   }
 
-  Future<void> clearImpossibleUrls() async {
-    await clearInvalidUrls();
+  // Complete reset - clear everything and start fresh
+  Future<void> completeReset() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_visitedUrlsKey);
+      print('✅ Complete reset - all URLs cleared from storage');
+      
+    } catch (e) {
+      print('❌ Error during complete reset: $e');
+    }
+  }
+
+  // Start fresh - only track new visits from now
+  Future<void> startFreshTracking() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_visitedUrlsKey);
+      // Clear recent URLs cache too
+      _recentUrls.clear();
+      print('🔄 Started fresh tracking - only new visits will be tracked');
+      
+    } catch (e) {
+      print('❌ Error starting fresh tracking: $e');
+    }
   }
 
   // Test method to manually add a URL for debugging

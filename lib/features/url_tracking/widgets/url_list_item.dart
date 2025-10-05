@@ -153,14 +153,6 @@ class UrlListItem extends StatelessWidget {
     );
   }
 
-  String _getDomainFromUrl(String url) {
-    try {
-      final uri = Uri.parse(url);
-      return uri.host;
-    } catch (e) {
-      return url;
-    }
-  }
 
   String _getSiteName(String url, String title) {
     // If title contains useful site name, use it

@@ -13,6 +13,7 @@ import android.app.usage.UsageStatsManager
 import android.app.usage.UsageStats
 import android.app.usage.UsageEvents
 import android.os.Build
+import android.provider.Settings
 import java.util.*
 import java.text.SimpleDateFormat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -147,6 +148,24 @@ class AppListPlugin : FlutterPlugin, MethodCallHandler {
                     result.error("ERROR", "Failed to check if app is installed", e.message)
                 }
             }
+            "hasUsageStatsPermission" -> {
+                try {
+                    val hasPermission = hasUsageStatsPermission()
+                    result.success(hasPermission)
+                } catch (e: Exception) {
+                    Log.e("AppListPlugin", "Error checking usage stats permission", e)
+                    result.error("ERROR", "Failed to check usage stats permission", e.message)
+                }
+            }
+            "requestUsageStatsPermission" -> {
+                try {
+                    requestUsageStatsPermission()
+                    result.success(null)
+                } catch (e: Exception) {
+                    Log.e("AppListPlugin", "Error requesting usage stats permission", e)
+                    result.error("ERROR", "Failed to request usage stats permission", e.message)
+                }
+            }
             else -> {
                 result.notImplemented()
             }
@@ -264,6 +283,22 @@ class AppListPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
+    private fun hasUsageStatsPermission(): Boolean {
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+        val mode = appOps.checkOpNoThrow(
+            android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+            android.os.Process.myUid(),
+            context.packageName
+        )
+        return mode == android.app.AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun requestUsageStatsPermission() {
+        val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        context.startActivity(intent)
+    }
+
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
     }
@@ -274,19 +309,50 @@ class AppListPlugin : FlutterPlugin, MethodCallHandler {
             val endTime = System.currentTimeMillis()
             val startTime = endTime - (days * 24 * 60 * 60 * 1000L)
 
+            Log.d("AppListPlugin", "Querying usage stats from $startTime to $endTime (${days} days)")
+            
+            // Try different intervals to get more comprehensive data
             val usageStatsList = usageStatsManager.queryUsageStats(
-                UsageStatsManager.INTERVAL_DAILY,
+                UsageStatsManager.INTERVAL_BEST,
                 startTime,
                 endTime
             )
+            
+            Log.d("AppListPlugin", "Found ${usageStatsList?.size ?: 0} usage stats entries")
+            
+            // If no data found, try with different intervals
+            var finalUsageStatsList = usageStatsList
+            if (finalUsageStatsList.isNullOrEmpty()) {
+                Log.d("AppListPlugin", "No data with INTERVAL_BEST, trying INTERVAL_DAILY")
+                finalUsageStatsList = usageStatsManager.queryUsageStats(
+                    UsageStatsManager.INTERVAL_DAILY,
+                    startTime,
+                    endTime
+                )
+                Log.d("AppListPlugin", "Found ${finalUsageStatsList?.size ?: 0} usage stats entries with INTERVAL_DAILY")
+                
+                // If still no data, try with a much shorter time window (last 24 hours)
+                if (finalUsageStatsList.isNullOrEmpty()) {
+                    Log.d("AppListPlugin", "No data with INTERVAL_DAILY, trying last 24 hours")
+                    val last24Hours = endTime - (24 * 60 * 60 * 1000L)
+                    finalUsageStatsList = usageStatsManager.queryUsageStats(
+                        UsageStatsManager.INTERVAL_DAILY,
+                        last24Hours,
+                        endTime
+                    )
+                    Log.d("AppListPlugin", "Found ${finalUsageStatsList?.size ?: 0} usage stats entries for last 24 hours")
+                }
+            }
 
             val packageManager = context.packageManager
             val appUsageList = mutableListOf<Map<String, Any>>()
             var totalScreenTime = 0L
             var totalPhoneUsage = 0L
 
-            usageStatsList?.forEach { usageStats ->
+            finalUsageStatsList?.forEach { usageStats ->
                 try {
+                    Log.d("AppListPlugin", "Processing ${usageStats.packageName}: time=${usageStats.totalTimeInForeground}ms")
+                    
                     val applicationInfo = packageManager.getApplicationInfo(usageStats.packageName, 0)
                     val appName = packageManager.getApplicationLabel(applicationInfo).toString()
 
@@ -322,6 +388,8 @@ class AppListPlugin : FlutterPlugin, MethodCallHandler {
                     Log.w("AppListPlugin", "Could not get info for package: ${usageStats.packageName}")
                 }
             }
+            
+            Log.d("AppListPlugin", "Total apps processed: ${appUsageList.size}, Total screen time: ${totalScreenTime}ms")
 
             // Sort by usage time (descending)
             appUsageList.sortByDescending { (it["totalTimeInForeground"] as Long) }

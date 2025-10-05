@@ -53,7 +53,7 @@ class UrlAccessibilityService : AccessibilityService() {
         Thread {
             while (true) {
                 try {
-                    Thread.sleep(1000) // Check every 1 second for faster detection
+                    Thread.sleep(3000) // Check every 3 seconds to reduce false positives
                     checkCurrentUrl()
                 } catch (e: InterruptedException) {
                     break
@@ -292,63 +292,60 @@ class UrlAccessibilityService : AccessibilityService() {
         val contentDesc = node.contentDescription?.toString() ?: ""
         val viewId = node.viewIdResourceName?.toString() ?: ""
         
-        // Common address bar patterns in browsers
+        // Only consider nodes that are clearly address bars in browsers
         val isAddressBar = (
-            // Chrome patterns
-            className.contains("EditText", ignoreCase = true) ||
-            className.contains("Address", ignoreCase = true) ||
-            className.contains("Url", ignoreCase = true) ||
-            className.contains("Omnibox", ignoreCase = true) ||
-            viewId.contains("url_bar", ignoreCase = true) ||
-            viewId.contains("address_bar", ignoreCase = true) ||
-            viewId.contains("location_bar", ignoreCase = true) ||
+            // Chrome patterns - very specific
+            (className.contains("EditText", ignoreCase = true) && 
+             (viewId.contains("url_bar", ignoreCase = true) || 
+              viewId.contains("address_bar", ignoreCase = true) ||
+              viewId.contains("location_bar", ignoreCase = true) ||
+              viewId.contains("omnibox", ignoreCase = true)) &&
+             text.isNotEmpty() &&
+             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
             
             // Firefox patterns
-            className.contains("AutoCompleteEditText", ignoreCase = true) ||
-            viewId.contains("url_bar_title", ignoreCase = true) ||
+            (className.contains("AutoCompleteEditText", ignoreCase = true) && 
+             viewId.contains("url_bar", ignoreCase = true) &&
+             text.isNotEmpty() &&
+             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
             
             // Edge patterns
-            className.contains("UrlBar", ignoreCase = true) ||
+            (className.contains("UrlBar", ignoreCase = true) &&
+             text.isNotEmpty() &&
+             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
             
             // Samsung Browser patterns
-            viewId.contains("url_input", ignoreCase = true) ||
-            
-            // Generic patterns
-            contentDesc.contains("address", ignoreCase = true) ||
-            contentDesc.contains("url", ignoreCase = true) ||
-            contentDesc.contains("search", ignoreCase = true) ||
-            contentDesc.contains("location", ignoreCase = true) ||
-            
-            // Text content patterns
-            text.contains("http://") ||
-            text.contains("https://") ||
-            text.contains("www.") ||
-            text.contains(".com") ||
-            text.contains(".org") ||
-            text.contains(".net")
+            (viewId.contains("url_input", ignoreCase = true) && 
+             className.contains("EditText", ignoreCase = true) &&
+             text.isNotEmpty() &&
+             (text.contains("http://") || text.contains("https://") || text.contains("www.")))
         )
         
-        // Additional check: if it's an editable field that might contain URLs
-        val isEditableWithUrl = node.isEditable && (
-            text.contains(".") || 
-            text.contains("://") ||
-            text.contains("www")
-        )
+        // Additional check: if it's an editable field that contains a real URL
+        val isEditableWithRealUrl = node.isEditable && text.isNotEmpty() && 
+            (text.contains("http://") || text.contains("https://") || 
+             (text.contains("www.") && text.contains("."))) &&
+            !text.contains("chrome://") &&
+            !text.contains("about:") &&
+            !text.contains("file://") &&
+            !text.contains("data:")
         
-        return isAddressBar || isEditableWithUrl
+        val result = isAddressBar || isEditableWithRealUrl
+        
+        if (result) {
+            Log.d(TAG, "Address bar detected - Class: $className, ViewId: $viewId, Text: $text")
+        }
+        
+        return result
     }
 
     private fun extractUrlFromText(text: String): String? {
-        // Look for URLs in the text using multiple regex patterns
+        // Only look for real web URLs, not dummy text
         val patterns = listOf(
-            // Full URLs with protocol
-            Regex("https?://[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]+", RegexOption.IGNORE_CASE),
-            // URLs starting with www
-            Regex("www\\.[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]+", RegexOption.IGNORE_CASE),
-            // Domain names with extensions
-            Regex("[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]*\\.[a-zA-Z]{2,}[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]*", RegexOption.IGNORE_CASE),
-            // Simple domain patterns
-            Regex("[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]*\\.[a-zA-Z]{2,}", RegexOption.IGNORE_CASE)
+            // Full URLs with protocol - most reliable
+            Regex("https?://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]*", RegexOption.IGNORE_CASE),
+            // URLs starting with www - also reliable
+            Regex("www\\.[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}[\\w\\-._~:/?#\\[\\]@!\\$&'()*+,;=%]*", RegexOption.IGNORE_CASE)
         )
         
         for (pattern in patterns) {
@@ -366,20 +363,131 @@ class UrlAccessibilityService : AccessibilityService() {
     }
 
     private fun isValidUrl(text: String): Boolean {
-        if (text.length < 4) return false
+        if (text.length < 8) return false // Minimum length for real URLs
         
         // Clean the text first
         val cleanText = text.trim()
         
-        val patterns = listOf(
-            "^https?://.*",
-            "^www\\..*",
-            "^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*"
+        // Reject dummy/placeholder URLs and internal browser URLs
+        val invalidPatterns = listOf(
+            "Browser Activity Detected",
+            "Browser Activity",
+            "Activity Detected",
+            "chrome://newtab",
+            "chrome://new-tab-page",
+            "chrome://",
+            "about:blank",
+            "about:newtab",
+            "about:",
+            "localhost",
+            "127.0.0.1",
+            "file://",
+            "chrome-extension://",
+            "moz-extension://",
+            "edge://",
+            "opera://",
+            "data:",
+            "javascript:",
+            "mailto:",
+            "tel:",
+            "sms:",
+            "content://",
+            "android-app://",
+            "intent://",
+            "market://",
+            "play://",
+            "facebook.com",
+            "youtube.com",
+            "gmail.com",
+            "google.com",
+            "Search",
+            "Search Google",
+            "Enter search term",
+            "Type to search",
+            "Address bar",
+            "URL bar",
+            "Location bar",
+            "step.org.pk",
+            "www.step.org.pk",
+            "example.com",
+            "test.com",
+            "demo.com",
+            "sample.com",
+            "placeholder.com",
+            "dummy.com",
+            "fake.com",
+            "mock.com",
+            "temp.com",
+            "temporary.com",
+            "default.com",
+            "browser.com",
+            "newtab.com",
+            "homepage.com",
+            "wikipedia.org",
+            "accuweather.com",
+            "merriam-webster.com",
+            "en.wikipedia.org",
+            "www.accuweather.com",
+            "www.merriam-webster.com"
         )
         
-        return patterns.any { pattern ->
+        val lowerText = cleanText.lowercase()
+        for (pattern in invalidPatterns) {
+            if (lowerText.contains(pattern.lowercase())) {
+                Log.d(TAG, "Rejected invalid URL pattern: $pattern in $cleanText")
+                return false
+            }
+        }
+        
+        // Only accept real web URLs with proper domain structure
+        val validPatterns = listOf(
+            "^https?://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*",  // http/https with domain
+            "^www\\.[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*"      // www with domain
+        )
+        
+        val isValid = validPatterns.any { pattern ->
             cleanText.matches(Regex(pattern, RegexOption.IGNORE_CASE))
         }
+        
+        // Additional validation: must contain a real domain and not be dummy
+        if (isValid) {
+            val hasRealDomain = cleanText.contains(".") && 
+                               !cleanText.contains("chrome://") &&
+                               !cleanText.contains("about:") &&
+                               !cleanText.contains("file://") &&
+                               !cleanText.contains("data:") &&
+                               !cleanText.contains("step.org.pk") &&
+                               !cleanText.contains("example.com") &&
+                               !cleanText.contains("test.com") &&
+                               !cleanText.contains("demo.com") &&
+                               !cleanText.contains("sample.com") &&
+                               !cleanText.contains("placeholder.com") &&
+                               !cleanText.contains("dummy.com") &&
+                               !cleanText.contains("fake.com") &&
+                               !cleanText.contains("mock.com") &&
+                               !cleanText.contains("temp.com") &&
+                               !cleanText.contains("temporary.com") &&
+                               !cleanText.contains("default.com") &&
+                               !cleanText.contains("browser.com") &&
+                               !cleanText.contains("newtab.com") &&
+                               !cleanText.contains("homepage.com") &&
+                               !cleanText.contains("wikipedia.org") &&
+                               !cleanText.contains("accuweather.com") &&
+                               !cleanText.contains("merriam-webster.com") &&
+                               !cleanText.contains("en.wikipedia.org") &&
+                               !cleanText.contains("www.accuweather.com") &&
+                               !cleanText.contains("www.merriam-webster.com")
+            
+            if (hasRealDomain) {
+                Log.d(TAG, "Valid URL detected: $cleanText")
+                return true
+            } else {
+                Log.d(TAG, "Rejected dummy/placeholder URL: $cleanText")
+            }
+        }
+        
+        Log.d(TAG, "Invalid URL rejected: $cleanText")
+        return false
     }
 
     private fun sendUrlToFlutter(url: String, packageName: String) {

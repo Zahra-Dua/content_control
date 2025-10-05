@@ -7,9 +7,15 @@ class UsageStatsService {
   /// Get usage statistics for all apps for the specified number of days
   static Future<DeviceUsageStats?> getUsageStats({int days = 1}) async {
     try {
+      print('UsageStatsService: Requesting usage stats for $days days');
       final result = await _channel.invokeMethod('getUsageStats', {'days': days});
+      print('UsageStatsService: Received result: $result');
       if (result != null) {
-        return DeviceUsageStats.fromMap(Map<String, dynamic>.from(result));
+        // Convert the result to the proper type
+        final Map<String, dynamic> resultMap = Map<String, dynamic>.from(result as Map);
+        final deviceStats = DeviceUsageStats.fromMap(resultMap);
+        print('UsageStatsService: Parsed device stats - ${deviceStats.appUsageStats.length} apps, total time: ${deviceStats.totalScreenTime}ms');
+        return deviceStats;
       }
       return null;
     } catch (e) {
@@ -26,7 +32,7 @@ class UsageStatsService {
         'days': days,
       });
       if (result != null) {
-        return AppUsageStats.fromMap(Map<String, dynamic>.from(result));
+        return AppUsageStats.fromMap(Map<String, dynamic>.from(result as Map));
       }
       return null;
     } catch (e) {
@@ -40,12 +46,32 @@ class UsageStatsService {
     try {
       final result = await _channel.invokeMethod('getTotalScreenTime', {'days': days});
       if (result != null) {
-        return Map<String, dynamic>.from(result);
+        return Map<String, dynamic>.from(result as Map);
       }
       return null;
     } catch (e) {
       print('Error getting total screen time: $e');
       return null;
+    }
+  }
+
+  /// Check if usage stats permission is granted
+  static Future<bool> hasUsageStatsPermission() async {
+    try {
+      final result = await _channel.invokeMethod('hasUsageStatsPermission');
+      return result as bool? ?? false;
+    } catch (e) {
+      print('Error checking usage stats permission: $e');
+      return false;
+    }
+  }
+
+  /// Request usage stats permission (opens settings)
+  static Future<void> requestUsageStatsPermission() async {
+    try {
+      await _channel.invokeMethod('requestUsageStatsPermission');
+    } catch (e) {
+      print('Error requesting usage stats permission: $e');
     }
   }
 

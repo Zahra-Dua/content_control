@@ -5,7 +5,7 @@ import '../services/app_list_service.dart';
 import '../services/usage_stats_service.dart';
 
 class AppListScreen extends StatefulWidget {
-  const AppListScreen({Key? key}) : super(key: key);
+  const AppListScreen({super.key});
 
   @override
   State<AppListScreen> createState() => _AppListScreenState();
@@ -15,7 +15,7 @@ class _AppListScreenState extends State<AppListScreen> {
   final AppListService _appListService = AppListService();
   List<InstalledApp> _apps = [];
   DeviceUsageStats? _deviceUsageStats;
-  Map<String, AppUsageStats> _appUsageMap = {};
+  final Map<String, AppUsageStats> _appUsageMap = {};
   bool _isLoading = true;
   bool _showUserAppsOnly = true;
   bool _showUsageStats = true;
@@ -57,6 +57,13 @@ class _AppListScreenState extends State<AppListScreen> {
 
   Future<void> _loadUsageStats() async {
     try {
+      // First check if we have permission
+      final hasPermission = await UsageStatsService.hasUsageStatsPermission();
+      if (!hasPermission) {
+        _showPermissionDialog();
+        return;
+      }
+
       final deviceStats = await UsageStatsService.getUsageStats(days: _usageStatsDays);
       if (deviceStats != null) {
         _deviceUsageStats = deviceStats;
@@ -67,6 +74,7 @@ class _AppListScreenState extends State<AppListScreen> {
       }
     } catch (e) {
       print('Error loading usage stats: $e');
+      _showErrorSnackBar('Error loading usage stats: $e');
     }
   }
 
@@ -84,6 +92,88 @@ class _AppListScreenState extends State<AppListScreen> {
       SnackBar(
         content: Text(message),
         backgroundColor: Colors.green,
+      ),
+    );
+  }
+
+  void _showPermissionDialog() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.warning, color: Colors.orange),
+            SizedBox(width: 8),
+            Text('Permission Required'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'To show app usage statistics, you need to grant "Usage Access" permission.',
+              style: TextStyle(fontSize: 16),
+            ),
+            SizedBox(height: 16),
+            Text(
+              'Steps to enable:',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            SizedBox(height: 8),
+            Text('1. Tap "Open Settings" below'),
+            Text('2. Find "Content Control" in the list'),
+            Text('3. Toggle "Allow usage access" ON'),
+            Text('4. Return to this app'),
+            SizedBox(height: 16),
+            Container(
+              padding: EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.blue.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.blue.shade200),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.info, color: Colors.blue.shade700, size: 20),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Without this permission, usage time will show as 0 minutes.',
+                      style: TextStyle(
+                        color: Colors.blue.shade700,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              setState(() {
+                _showUsageStats = false;
+              });
+            },
+            child: Text('Skip'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              Navigator.of(context).pop();
+              await UsageStatsService.requestUsageStatsPermission();
+              // Wait a moment for user to grant permission, then refresh
+              Future.delayed(Duration(seconds: 2), () {
+                _loadUsageStats();
+              });
+            },
+            child: Text('Open Settings'),
+          ),
+        ],
       ),
     );
   }
@@ -266,7 +356,12 @@ class _AppListScreenState extends State<AppListScreen> {
           ),
           IconButton(
             icon: Icon(Icons.refresh),
-            onPressed: _loadApps,
+            onPressed: () async {
+              if (_showUsageStats) {
+                await _loadUsageStats();
+              }
+              _loadApps();
+            },
             tooltip: 'Refresh',
           ),
         ],
@@ -293,75 +388,120 @@ class _AppListScreenState extends State<AppListScreen> {
           ),
           
           // Usage Stats Summary
-          if (_showUsageStats && _deviceUsageStats != null)
+          if (_showUsageStats)
             Container(
               margin: EdgeInsets.all(16),
               padding: EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: Colors.blue.shade50,
+                color: _deviceUsageStats != null ? Colors.blue.shade50 : Colors.orange.shade50,
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: Colors.blue.shade200),
+                border: Border.all(
+                  color: _deviceUsageStats != null ? Colors.blue.shade200 : Colors.orange.shade200,
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    'Usage Summary (${_usageStatsDays} day${_usageStatsDays > 1 ? 's' : ''})',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.blue.shade800,
-                    ),
-                  ),
-                  SizedBox(height: 12),
                   Row(
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Total Screen Time',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: Colors.grey.shade700,
-                              ),
-                            ),
-                            Text(
-                              _deviceUsageStats!.formattedTotalScreenTime,
-                              style: TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blue.shade800,
-                              ),
-                            ),
-                          ],
-                        ),
+                      Icon(
+                        _deviceUsageStats != null ? Icons.timer : Icons.warning,
+                        color: _deviceUsageStats != null ? Colors.blue.shade800 : Colors.orange.shade700,
                       ),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Phone Usage',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w600,
-                                color: Colors.grey.shade700,
-                              ),
-                            ),
-                            Text(
-                              _deviceUsageStats!.formattedTotalPhoneUsage,
-                              style: TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.green.shade700,
-                              ),
-                            ),
-                          ],
+                      SizedBox(width: 8),
+                      Text(
+                        'Usage Summary ($_usageStatsDays day${_usageStatsDays > 1 ? 's' : ''})',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                          color: _deviceUsageStats != null ? Colors.blue.shade800 : Colors.orange.shade700,
                         ),
                       ),
                     ],
                   ),
+                  SizedBox(height: 12),
+                  if (_deviceUsageStats != null) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Total Screen Time',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.grey.shade700,
+                                ),
+                              ),
+                              Text(
+                                _deviceUsageStats!.formattedTotalScreenTime,
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.blue.shade800,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Phone Usage',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.grey.shade700,
+                                ),
+                              ),
+                              Text(
+                                _deviceUsageStats!.formattedTotalPhoneUsage,
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.green.shade700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ] else ...[
+                    Text(
+                      'Usage data not available',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.orange.shade700,
+                      ),
+                    ),
+                    SizedBox(height: 8),
+                    Text(
+                      'Grant "Usage Access" permission to see app usage statistics.',
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                    SizedBox(height: 12),
+                    ElevatedButton.icon(
+                      onPressed: () async {
+                        await UsageStatsService.requestUsageStatsPermission();
+                        Future.delayed(Duration(seconds: 2), () {
+                          _loadUsageStats();
+                        });
+                      },
+                      icon: Icon(Icons.settings),
+                      label: Text('Open Settings'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.orange.shade600,
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -456,13 +596,13 @@ class AppListItem extends StatelessWidget {
   final VoidCallback onUninstall;
 
   const AppListItem({
-    Key? key,
+    super.key,
     required this.app,
     this.usageStats,
     this.showUsageStats = false,
     required this.onLaunch,
     required this.onUninstall,
-  }) : super(key: key);
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -567,16 +707,25 @@ class AppListItem extends StatelessWidget {
               Container(
                 padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: Colors.grey.shade100,
+                  color: Colors.orange.shade50,
                   borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.orange.shade200),
                 ),
-                child: Text(
-                  'No usage data',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Colors.grey.shade600,
-                    fontStyle: FontStyle.italic,
-                  ),
+                child: Row(
+                  children: [
+                    Icon(Icons.warning, size: 14, color: Colors.orange.shade700),
+                    SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        'Usage data not available - Check permissions',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.orange.shade700,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'url_tracking_event.dart';
 import 'url_tracking_state.dart';
 import '../models/visited_url.dart';
