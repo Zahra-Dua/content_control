@@ -9,6 +9,7 @@ import '../features/url_tracking/widgets/url_list_item.dart';
 import '../widgets/permission_dialog.dart';
 import 'package:content_control/features/url_tracking/services/url_tracking_service.dart';
 import 'app_list_screen.dart';
+import 'digital_wellbeing_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -25,12 +26,16 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _urlTrackingService = UrlTrackingService();
     
-    // Start completely fresh - clear all old data
+    // Start completely fresh - CLEAN ALL OLD DATA
     Future.delayed(const Duration(milliseconds: 500), () async {
       if (mounted) {
-        // Clear all old URLs and start fresh
+        // Clear ALL old URLs and start completely fresh
         await _urlTrackingService.startFreshTracking();
+        
+        // Start with empty list - NO old data loading
         context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
+        
+        print('🧹 HOME SCREEN: Started with clean slate, no old data');
         
         // Automatically start tracking if permissions are available
         Future.delayed(const Duration(milliseconds: 1000), () {
@@ -58,15 +63,14 @@ class _HomeScreenState extends State<HomeScreen> {
         );
         break;
       case 'clean':
-        _urlTrackingService.clearInvalidUrls().then((_) {
-          context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Invalid URLs cleaned'),
-              backgroundColor: Colors.green,
-            ),
-          );
-        });
+        // NO STORAGE CLEANING - Just reload
+        context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('URL list refreshed'),
+            backgroundColor: Colors.green,
+          ),
+        );
         break;
       case 'reset':
         _showResetDialog();
@@ -117,6 +121,9 @@ class _HomeScreenState extends State<HomeScreen> {
         break;
       case 'debug_accessibility':
         _debugAccessibility();
+        break;
+      case 'debug_status':
+        _debugServiceStatus();
         break;
     }
   }
@@ -173,6 +180,43 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
     );
+  }
+
+  void _debugServiceStatus() async {
+    try {
+      final status = await _urlTrackingService.getServiceStatus();
+      final state = context.read<UrlTrackingBloc>().state;
+      
+      String message = 'Service Status:\n';
+      message += 'Tracking Active: ${status['isTracking'] ? "✅ Yes" : "❌ No"}\n';
+      message += 'Accessibility Permission: ${status['hasAccessibilityPermission'] ? "✅ Granted" : "❌ Not Granted"}\n';
+      message += 'Usage Stats Permission: ${status['hasUsageStatsPermission'] ? "✅ Granted" : "❌ Not Granted"}\n';
+      message += 'Recent URLs Cache: ${status['recentUrlsCount']}\n';
+      message += 'Total URLs Processed: ${status['processedUrlsCount']}\n';
+      message += 'Last Check Time: ${status['lastCheckTime'] ?? "Never"}\n\n';
+      
+      if (state is UrlTrackingLoaded) {
+        message += 'UI State:\n';
+        message += 'URLs in List: ${state.visitedUrls.length}\n';
+        message += 'Tracking Active: ${state.isTrackingActive ? "✅ Yes" : "❌ No"}\n';
+        message += 'Has Permissions: ${state.hasPermissions ? "✅ Yes" : "❌ No"}\n';
+      }
+      
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: Colors.blue,
+          duration: Duration(seconds: 8),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error getting service status: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
   }
 
   void _testBrowserDetection() async {
@@ -418,7 +462,7 @@ class _HomeScreenState extends State<HomeScreen> {
     ).then((confirmed) async {
       if (confirmed == true) {
         try {
-          await _urlTrackingService.resetUrlHistory();
+          // NO STORAGE RESET - Just reload
           context.read<UrlTrackingBloc>().add(const LoadVisitedUrls());
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -592,6 +636,17 @@ class _HomeScreenState extends State<HomeScreen> {
             },
             tooltip: 'View Installed Apps',
           ),
+          // Digital Wellbeing button
+          IconButton(
+            icon: const Icon(Icons.insights),
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => const DigitalWellbeingScreen()),
+              );
+            },
+            tooltip: 'Digital Wellbeing & Usage Stats',
+          ),
           // Clear dummy URLs button
           IconButton(
             icon: const Icon(Icons.cleaning_services),
@@ -603,6 +658,12 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: const Icon(Icons.restart_alt),
             onPressed: () => _completeReset(),
             tooltip: 'Complete Reset - Start Fresh',
+          ),
+          // Test URL detection button
+          IconButton(
+            icon: const Icon(Icons.bug_report),
+            onPressed: () => _testUrlDetection(),
+            tooltip: 'Test URL Detection',
           ),
           // More options menu
           PopupMenuButton<String>(
@@ -728,12 +789,23 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
+              PopupMenuItem(
+                value: 'debug_status',
+                child: Row(
+                  children: [
+                    Icon(Icons.analytics, color: Colors.blue),
+                    SizedBox(width: 8),
+                    Text('Service Status'),
+                  ],
+                ),
+              ),
             ],
             child: Icon(Icons.more_vert),
           ),
         ],
       ),
-      body: BlocConsumer<UrlTrackingBloc, UrlTrackingState>(
+      body: SafeArea(
+        child: BlocConsumer<UrlTrackingBloc, UrlTrackingState>(
         listener: (context, state) {
           if (state is UrlTrackingError) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -847,47 +919,49 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 // URL List
                 Expanded(
-                  child: ListView.builder(
-                    itemCount: state.visitedUrls.where((url) => 
-                      url.url.isNotEmpty && url.url != 'Browser Activity Detected').length,
-                    itemBuilder: (context, index) {
-                      final validUrls = state.visitedUrls.where((url) => 
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final list = state.visitedUrls.where((url) => 
                         url.url.isNotEmpty && url.url != 'Browser Activity Detected').toList();
-                      final url = validUrls[index];
-                      return UrlListItem(
-                        url: url,
-                        onTap: () => _launchUrl(url.url),
-                        onBlockToggle: (isBlocked) async {
-                          context.read<UrlTrackingBloc>().add(
-                            UpdateUrlBlockStatus(
-                              urlId: url.id,
-                              isBlocked: isBlocked,
-                            ),
-                          );
-                          
-                          // Also handle VPN-level blocking
-                          final domain = _getDomainFromUrl(url.url);
-                          if (isBlocked) {
-                            await _urlTrackingService.addBlockedDomain(domain);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text('URL blocked at system level: $domain'),
-                                backgroundColor: Colors.red,
-                              ),
-                            );
-                          } else {
-                            await _urlTrackingService.removeBlockedDomain(domain);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text('URL unblocked at system level: $domain'),
-                                backgroundColor: Colors.green,
-                              ),
-                            );
-                          }
-                        },
-                        onDelete: () {
-                          context.read<UrlTrackingBloc>().add(
-                            DeleteVisitedUrl(url.id),
+                      return ListView.separated(
+                        itemCount: list.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 4),
+                        itemBuilder: (context, index) {
+                          final url = list[index];
+                          return UrlListItem(
+                            url: url,
+                            onTap: () => _launchUrl(url.url),
+                            onBlockToggle: (isBlocked) async {
+                              context.read<UrlTrackingBloc>().add(
+                                UpdateUrlBlockStatus(
+                                  urlId: url.id,
+                                  isBlocked: isBlocked,
+                                ),
+                              );
+                              final domain = _getDomainFromUrl(url.url);
+                              if (isBlocked) {
+                                await _urlTrackingService.addBlockedDomain(domain);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text('URL blocked at system level: $domain'),
+                                    backgroundColor: Colors.red,
+                                  ),
+                                );
+                              } else {
+                                await _urlTrackingService.removeBlockedDomain(domain);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text('URL unblocked at system level: $domain'),
+                                    backgroundColor: Colors.green,
+                                  ),
+                                );
+                              }
+                            },
+                            onDelete: () {
+                              context.read<UrlTrackingBloc>().add(
+                                DeleteVisitedUrl(url.id),
+                              );
+                            },
                           );
                         },
                       );
@@ -962,6 +1036,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
         },
       ),
+      ),
       floatingActionButton: FloatingActionButton(
         onPressed: () => _showQuickAddDialog(),
         child: Icon(Icons.add),
@@ -972,11 +1047,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _clearDummyUrls() async {
     try {
-      await _urlTrackingService.clearAllDummyUrls();
+      // NO STORAGE CLEARING - Just reload
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('All dummy URLs cleared successfully! Only real visited URLs remain.'),
+            content: Text('URL list refreshed! Only real-time URLs are shown.'),
             backgroundColor: Colors.green,
           ),
         );
@@ -987,7 +1062,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error clearing dummy URLs: $e'),
+            content: Text('Error refreshing URLs: $e'),
             backgroundColor: Colors.red,
           ),
         );
@@ -997,6 +1072,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _completeReset() async {
     try {
+      // CLEAR ALL CACHE AND OLD DATA
       await _urlTrackingService.startFreshTracking();
       if (mounted) {
         // Reload URLs after clearing
@@ -1004,10 +1080,13 @@ class _HomeScreenState extends State<HomeScreen> {
         
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Fresh start! Only URLs you visit NOW will be tracked.'),
+            content: Text('🧹 COMPLETE CLEAN START! All old data cleared. Only fresh URLs will show.'),
             backgroundColor: Colors.green,
+            duration: Duration(seconds: 3),
           ),
         );
+        
+        print('🧹 COMPLETE RESET: All cache and old data cleared');
       }
     } catch (e) {
       if (mounted) {
@@ -1019,6 +1098,17 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       }
     }
+  }
+
+  void _testUrlDetection() async {
+    print('🧪 Testing URL detection...');
+    await _urlTrackingService.testUrlDetection();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Test URL sent - check console logs'),
+        duration: Duration(seconds: 3),
+      ),
+    );
   }
 
   void _showQuickAddDialog() {

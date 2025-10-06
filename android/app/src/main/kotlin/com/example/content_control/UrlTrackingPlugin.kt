@@ -89,6 +89,57 @@ class UrlTrackingPlugin : FlutterPlugin, MethodCallHandler {
                 testUrlDetection()
                 result.success(null)
             }
+            "getForegroundPackage" -> {
+                result.success(getForegroundPackage())
+            }
+            "setAppRestriction" -> {
+                val pkg = call.argument<String>("packageName")
+                val until = call.argument<Long>("untilMs")
+                if (pkg != null && until != null) {
+                    UrlAccessibilityService.setAppRestriction(pkg, until)
+                    result.success(true)
+                } else {
+                    result.error("INVALID_ARGUMENT", "packageName and untilMs required", null)
+                }
+            }
+            "clearAppRestriction" -> {
+                val pkg = call.argument<String>("packageName")
+                if (pkg != null) {
+                    UrlAccessibilityService.clearAppRestriction(pkg)
+                    result.success(true)
+                } else {
+                    result.error("INVALID_ARGUMENT", "packageName required", null)
+                }
+            }
+            "clearAllRestrictions" -> {
+                UrlAccessibilityService.clearAllRestrictions()
+                result.success(true)
+            }
+            "setGlobalRestriction" -> {
+                val until = call.argument<Long>("untilMs")
+                if (until != null) {
+                    UrlAccessibilityService.setGlobalRestriction(until)
+                    result.success(true)
+                } else {
+                    result.error("INVALID_ARGUMENT", "untilMs required", null)
+                }
+            }
+            "clearGlobalRestriction" -> {
+                UrlAccessibilityService.clearGlobalRestriction()
+                result.success(true)
+            }
+            "setGlobalDailyLimitMinutes" -> {
+                val minutes = call.argument<Int>("minutes") ?: 0
+                val prefs = context.getSharedPreferences("content_control_prefs", Context.MODE_PRIVATE)
+                prefs.edit().putInt("global_daily_limit_minutes", minutes).apply()
+                result.success(true)
+            }
+            "clearGlobalDailyLimitMinutes" -> {
+                val prefs = context.getSharedPreferences("content_control_prefs", Context.MODE_PRIVATE)
+                prefs.edit().putInt("global_daily_limit_minutes", 0).apply()
+                UrlAccessibilityService.clearGlobalRestriction()
+                result.success(true)
+            }
             else -> {
                 result.notImplemented()
             }
@@ -158,6 +209,21 @@ class UrlTrackingPlugin : FlutterPlugin, MethodCallHandler {
             "com.UCMobile.intl" -> "UC Browser"
             "com.brave.browser" -> "Brave Browser"
             else -> "Unknown Browser"
+        }
+    }
+
+    private fun getForegroundPackage(): String? {
+        return try {
+            val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val end = System.currentTimeMillis()
+            val start = end - 10_000 // last 10s
+            val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end)
+            if (stats.isNullOrEmpty()) return null
+            val last = stats.maxByOrNull { it.lastTimeUsed }
+            last?.packageName
+        } catch (e: Exception) {
+            Log.e("UrlTrackingPlugin", "getForegroundPackage error: ${e.message}")
+            null
         }
     }
 

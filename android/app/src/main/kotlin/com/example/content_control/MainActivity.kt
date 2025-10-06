@@ -8,5 +8,6 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         flutterEngine.plugins.add(UrlTrackingPlugin())
         flutterEngine.plugins.add(AppListPlugin())
+        flutterEngine.plugins.add(UsageStatsPlugin())
     }
 }

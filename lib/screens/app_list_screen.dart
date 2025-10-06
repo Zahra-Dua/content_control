@@ -13,8 +13,8 @@ class AppListScreen extends StatefulWidget {
 
 class _AppListScreenState extends State<AppListScreen> {
   final AppListService _appListService = AppListService();
+  final UsageStatsService _usageStatsService = UsageStatsService();
   List<InstalledApp> _apps = [];
-  DeviceUsageStats? _deviceUsageStats;
   final Map<String, AppUsageStats> _appUsageMap = {};
   bool _isLoading = true;
   bool _showUserAppsOnly = true;
@@ -57,21 +57,28 @@ class _AppListScreenState extends State<AppListScreen> {
 
   Future<void> _loadUsageStats() async {
     try {
-      // First check if we have permission
-      final hasPermission = await UsageStatsService.hasUsageStatsPermission();
+      final hasPermission = await _usageStatsService.hasUsageStatsPermission();
       if (!hasPermission) {
         _showPermissionDialog();
         return;
       }
 
-      final deviceStats = await UsageStatsService.getUsageStats(days: _usageStatsDays);
-      if (deviceStats != null) {
-        _deviceUsageStats = deviceStats;
-        _appUsageMap.clear();
-        for (final appUsage in deviceStats.appUsageStats) {
-          _appUsageMap[appUsage.packageName] = appUsage;
-        }
+      final now = DateTime.now();
+      final startTime = now.subtract(Duration(days: _usageStatsDays));
+      final usageStats = await _usageStatsService.getAppUsageStats(
+        startTime: startTime,
+        endTime: now,
+      );
+      
+      final appUsageMap = <String, AppUsageStats>{};
+      for (final stat in usageStats) {
+        appUsageMap[stat.packageName] = stat;
       }
+      
+      setState(() {
+        _appUsageMap.clear();
+        _appUsageMap.addAll(appUsageMap);
+      });
     } catch (e) {
       print('Error loading usage stats: $e');
       _showErrorSnackBar('Error loading usage stats: $e');
@@ -154,86 +161,18 @@ class _AppListScreenState extends State<AppListScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              setState(() {
-                _showUsageStats = false;
-              });
-            },
-            child: Text('Skip'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text('Cancel'),
           ),
           ElevatedButton(
             onPressed: () async {
               Navigator.of(context).pop();
-              await UsageStatsService.requestUsageStatsPermission();
-              // Wait a moment for user to grant permission, then refresh
-              Future.delayed(Duration(seconds: 2), () {
-                _loadUsageStats();
-              });
+              await _usageStatsService.requestUsageStatsPermission();
+              // Wait a bit for user to grant permission
+              await Future.delayed(Duration(seconds: 2));
+              await _loadUsageStats();
             },
             child: Text('Open Settings'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showUsageDaysDialog() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Select Usage Period'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            RadioListTile<int>(
-              title: Text('Today (1 day)'),
-              value: 1,
-              groupValue: _usageStatsDays,
-              onChanged: (value) {
-                if (value != null) {
-                  Navigator.pop(context);
-                  setState(() {
-                    _usageStatsDays = value;
-                  });
-                  _loadApps();
-                }
-              },
-            ),
-            RadioListTile<int>(
-              title: Text('Last 7 days'),
-              value: 7,
-              groupValue: _usageStatsDays,
-              onChanged: (value) {
-                if (value != null) {
-                  Navigator.pop(context);
-                  setState(() {
-                    _usageStatsDays = value;
-                  });
-                  _loadApps();
-                }
-              },
-            ),
-            RadioListTile<int>(
-              title: Text('Last 30 days'),
-              value: 30,
-              groupValue: _usageStatsDays,
-              onChanged: (value) {
-                if (value != null) {
-                  Navigator.pop(context);
-                  setState(() {
-                    _usageStatsDays = value;
-                  });
-                  _loadApps();
-                }
-              },
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text('Cancel'),
           ),
         ],
       ),
@@ -251,118 +190,104 @@ class _AppListScreenState extends State<AppListScreen> {
     }).toList();
   }
 
-  Future<void> _launchApp(InstalledApp app) async {
-    try {
-      final success = await _appListService.launchApp(app.packageName);
-      if (success) {
-        _showSuccessSnackBar('${app.appName} launched successfully');
-      } else {
-        _showErrorSnackBar('Failed to launch ${app.appName}');
-      }
-    } catch (e) {
-      _showErrorSnackBar('Error launching ${app.appName}: $e');
-    }
-  }
-
-  Future<void> _uninstallApp(InstalledApp app) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Uninstall App'),
-        content: Text('Are you sure you want to uninstall ${app.appName}?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text('Uninstall'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed == true) {
-      try {
-        final success = await _appListService.uninstallApp(app.packageName);
-        if (success) {
-          _showSuccessSnackBar('${app.appName} uninstall initiated');
-          _loadApps(); // Refresh the list
-        } else {
-          _showErrorSnackBar('Failed to uninstall ${app.appName}');
-        }
-      } catch (e) {
-        _showErrorSnackBar('Error uninstalling ${app.appName}: $e');
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Installed Apps'),
-        backgroundColor: Colors.blue,
-        foregroundColor: Colors.white,
+        title: Text('Installed Apps (${_filteredApps.length})'),
+        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
         actions: [
           IconButton(
-            icon: Icon(_showUsageStats ? Icons.timer : Icons.timer_off),
+            icon: Icon(_showUserAppsOnly ? Icons.person : Icons.all_inclusive),
+            onPressed: () {
+              setState(() {
+                _showUserAppsOnly = !_showUserAppsOnly;
+              });
+              _loadApps();
+            },
+            tooltip: _showUserAppsOnly ? 'Show All Apps' : 'Show User Apps Only',
+          ),
+          IconButton(
+            icon: Icon(_showUsageStats ? Icons.analytics : Icons.analytics_outlined),
             onPressed: () {
               setState(() {
                 _showUsageStats = !_showUsageStats;
               });
-              _loadApps();
+              if (_showUsageStats) {
+                _loadUsageStats();
+              }
             },
             tooltip: _showUsageStats ? 'Hide Usage Stats' : 'Show Usage Stats',
           ),
           PopupMenuButton<String>(
-            icon: Icon(Icons.filter_list),
             onSelected: (value) {
               switch (value) {
-                case 'user_apps':
-                  setState(() {
-                    _showUserAppsOnly = !_showUserAppsOnly;
-                  });
+                case 'refresh':
                   _loadApps();
                   break;
-                case 'usage_days':
-                  _showUsageDaysDialog();
+                case 'usage_1':
+                  setState(() {
+                    _usageStatsDays = 1;
+                  });
+                  if (_showUsageStats) _loadUsageStats();
+                  break;
+                case 'usage_7':
+                  setState(() {
+                    _usageStatsDays = 7;
+                  });
+                  if (_showUsageStats) _loadUsageStats();
+                  break;
+                case 'usage_30':
+                  setState(() {
+                    _usageStatsDays = 30;
+                  });
+                  if (_showUsageStats) _loadUsageStats();
                   break;
               }
             },
             itemBuilder: (context) => [
               PopupMenuItem(
-                value: 'user_apps',
+                value: 'refresh',
                 child: Row(
                   children: [
-                    Icon(_showUserAppsOnly ? Icons.apps : Icons.android),
+                    Icon(Icons.refresh),
                     SizedBox(width: 8),
-                    Text(_showUserAppsOnly ? 'Show All Apps' : 'Show User Apps Only'),
+                    Text('Refresh'),
                   ],
                 ),
               ),
               PopupMenuItem(
-                value: 'usage_days',
+                value: 'usage_1',
                 child: Row(
                   children: [
-                    Icon(Icons.date_range),
+                    Icon(Icons.today),
                     SizedBox(width: 8),
-                    Text('Usage Period ($_usageStatsDays days)'),
+                    Text('Usage: Last 1 Day'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: 'usage_7',
+                child: Row(
+                  children: [
+                    Icon(Icons.calendar_view_week),
+                    SizedBox(width: 8),
+                    Text('Usage: Last 7 Days'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: 'usage_30',
+                child: Row(
+                  children: [
+                    Icon(Icons.calendar_view_month),
+                    SizedBox(width: 8),
+                    Text('Usage: Last 30 Days'),
                   ],
                 ),
               ),
             ],
-          ),
-          IconButton(
-            icon: Icon(Icons.refresh),
-            onPressed: () async {
-              if (_showUsageStats) {
-                await _loadUsageStats();
-              }
-              _loadApps();
-            },
-            tooltip: 'Refresh',
+            child: Icon(Icons.more_vert),
           ),
         ],
       ),
@@ -376,8 +301,10 @@ class _AppListScreenState extends State<AppListScreen> {
                 hintText: 'Search apps...',
                 prefixIcon: Icon(Icons.search),
                 border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(12),
                 ),
+                filled: true,
+                fillColor: Colors.grey[100],
               ),
               onChanged: (value) {
                 setState(() {
@@ -387,152 +314,31 @@ class _AppListScreenState extends State<AppListScreen> {
             ),
           ),
           
-          // Usage Stats Summary
-          if (_showUsageStats)
+          // Usage stats summary
+          if (_showUsageStats && _appUsageMap.isNotEmpty)
             Container(
-              margin: EdgeInsets.all(16),
-              padding: EdgeInsets.all(16),
+              width: double.infinity,
+              margin: EdgeInsets.symmetric(horizontal: 16),
+              padding: EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: _deviceUsageStats != null ? Colors.blue.shade50 : Colors.orange.shade50,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _deviceUsageStats != null ? Colors.blue.shade200 : Colors.orange.shade200,
-                ),
+                color: Colors.blue.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.blue.shade200),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: Row(
                 children: [
-                  Row(
-                    children: [
-                      Icon(
-                        _deviceUsageStats != null ? Icons.timer : Icons.warning,
-                        color: _deviceUsageStats != null ? Colors.blue.shade800 : Colors.orange.shade700,
-                      ),
-                      SizedBox(width: 8),
-                      Text(
-                        'Usage Summary ($_usageStatsDays day${_usageStatsDays > 1 ? 's' : ''})',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: _deviceUsageStats != null ? Colors.blue.shade800 : Colors.orange.shade700,
-                        ),
-                      ),
-                    ],
+                  Icon(Icons.analytics, color: Colors.blue.shade700),
+                  SizedBox(width: 8),
+                  Text(
+                    'Usage Stats: Last $_usageStatsDays day${_usageStatsDays > 1 ? 's' : ''}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: Colors.blue.shade700,
+                    ),
                   ),
-                  SizedBox(height: 12),
-                  if (_deviceUsageStats != null) ...[
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Total Screen Time',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.grey.shade700,
-                                ),
-                              ),
-                              Text(
-                                _deviceUsageStats!.formattedTotalScreenTime,
-                                style: TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.blue.shade800,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Phone Usage',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.grey.shade700,
-                                ),
-                              ),
-                              Text(
-                                _deviceUsageStats!.formattedTotalPhoneUsage,
-                                style: TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.green.shade700,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ] else ...[
-                    Text(
-                      'Usage data not available',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.orange.shade700,
-                      ),
-                    ),
-                    SizedBox(height: 8),
-                    Text(
-                      'Grant "Usage Access" permission to see app usage statistics.',
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: Colors.grey.shade600,
-                      ),
-                    ),
-                    SizedBox(height: 12),
-                    ElevatedButton.icon(
-                      onPressed: () async {
-                        await UsageStatsService.requestUsageStatsPermission();
-                        Future.delayed(Duration(seconds: 2), () {
-                          _loadUsageStats();
-                        });
-                      },
-                      icon: Icon(Icons.settings),
-                      label: Text('Open Settings'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.orange.shade600,
-                        foregroundColor: Colors.white,
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
-          
-          // App count
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16.0),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  '${_filteredApps.length} apps found',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.grey[600],
-                  ),
-                ),
-                Text(
-                  _showUserAppsOnly ? 'User Apps' : 'All Apps',
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: Colors.blue,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          
-          const SizedBox(height: 8),
           
           // Apps list
           Expanded(
@@ -551,19 +357,19 @@ class _AppListScreenState extends State<AppListScreen> {
                             SizedBox(height: 16),
                             Text(
                               'No apps found',
-                              style: TextStyle(
-                                fontSize: 18,
+                              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                                 color: Colors.grey[600],
                               ),
                             ),
-                            if (_searchQuery.isNotEmpty)
+                            if (_searchQuery.isNotEmpty) ...[
+                              SizedBox(height: 8),
                               Text(
                                 'Try a different search term',
-                                style: TextStyle(
-                                  fontSize: 14,
+                                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                                   color: Colors.grey[500],
                                 ),
                               ),
+                            ],
                           ],
                         ),
                       )
@@ -571,14 +377,8 @@ class _AppListScreenState extends State<AppListScreen> {
                         itemCount: _filteredApps.length,
                         itemBuilder: (context, index) {
                           final app = _filteredApps[index];
-                          final usageStats = _showUsageStats ? _appUsageMap[app.packageName] : null;
-                          return AppListItem(
-                            app: app,
-                            usageStats: usageStats,
-                            showUsageStats: _showUsageStats,
-                            onLaunch: () => _launchApp(app),
-                            onUninstall: () => _uninstallApp(app),
-                          );
+                          final usageStats = _appUsageMap[app.packageName];
+                          return _buildAppCard(app, usageStats);
                         },
                       ),
           ),
@@ -586,42 +386,24 @@ class _AppListScreenState extends State<AppListScreen> {
       ),
     );
   }
-}
 
-class AppListItem extends StatelessWidget {
-  final InstalledApp app;
-  final AppUsageStats? usageStats;
-  final bool showUsageStats;
-  final VoidCallback onLaunch;
-  final VoidCallback onUninstall;
-
-  const AppListItem({
-    super.key,
-    required this.app,
-    this.usageStats,
-    this.showUsageStats = false,
-    required this.onLaunch,
-    required this.onUninstall,
-  });
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildAppCard(InstalledApp app, AppUsageStats? usageStats) {
     return Card(
       margin: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: ListTile(
         leading: CircleAvatar(
           backgroundColor: Colors.blue[100],
-          child: Icon(
-            Icons.apps,
-            color: Colors.blue[700],
+          child: Text(
+            app.appName.isNotEmpty ? app.appName[0].toUpperCase() : '?',
+            style: TextStyle(
+              color: Colors.blue[800],
+              fontWeight: FontWeight.bold,
+            ),
           ),
         ),
         title: Text(
           app.appName,
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 16,
-          ),
+          style: TextStyle(fontWeight: FontWeight.w500),
         ),
         subtitle: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -629,143 +411,214 @@ class AppListItem extends StatelessWidget {
             Text(
               app.packageName,
               style: TextStyle(
-                fontSize: 12,
                 color: Colors.grey[600],
+                fontSize: 12,
               ),
             ),
-            if (app.versionName != null)
-              Text(
-                'Version: ${app.versionName}',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Colors.grey[500],
-                ),
-              ),
-            if (showUsageStats && usageStats != null) ...[
+            if (_showUsageStats && usageStats != null) ...[
               SizedBox(height: 4),
-              Container(
-                padding: EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Colors.green.shade50,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.green.shade200),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.timer, size: 14, color: Colors.green.shade700),
-                        SizedBox(width: 4),
-                        Text(
-                          'Usage Time: ${usageStats!.formattedTime}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.green.shade700,
-                          ),
-                        ),
-                      ],
+              Row(
+                children: [
+                  Icon(Icons.schedule, size: 14, color: Colors.blue),
+                  SizedBox(width: 4),
+                  Text(
+                    'Usage Time: ${usageStats.formattedUsageTime}',
+                    style: TextStyle(
+                      color: Colors.blue[700],
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
                     ),
-                    if (usageStats!.launchCount > 0) ...[
-                      SizedBox(height: 2),
-                      Row(
-                        children: [
-                          Icon(Icons.launch, size: 14, color: Colors.blue.shade700),
-                          SizedBox(width: 4),
-                          Text(
-                            usageStats!.formattedLaunchCount,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Colors.blue.shade700,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                    if (usageStats!.lastTimeUsed > 0) ...[
-                      SizedBox(height: 2),
-                      Row(
-                        children: [
-                          Icon(Icons.access_time, size: 14, color: Colors.orange.shade700),
-                          SizedBox(width: 4),
-                          Text(
-                            'Last used: ${usageStats!.formattedLastUsed}',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Colors.orange.shade700,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ] else if (showUsageStats) ...[
-              SizedBox(height: 4),
-              Container(
-                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.orange.shade50,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.orange.shade200),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.warning, size: 14, color: Colors.orange.shade700),
-                    SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        'Usage data not available - Check permissions',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.orange.shade700,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-            if (app.isSystemApp)
-              Container(
-                margin: EdgeInsets.only(top: 4),
-                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: Colors.orange[100],
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  'System App',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: Colors.orange[800],
-                    fontWeight: FontWeight.bold,
                   ),
-                ),
+                ],
               ),
+              SizedBox(height: 2),
+              Row(
+                children: [
+                  Icon(Icons.launch, size: 14, color: Colors.green),
+                  SizedBox(width: 4),
+                  Text(
+                    'Launches: ${usageStats.launchCount}',
+                    style: TextStyle(
+                      color: Colors.green[700],
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+              if (usageStats.lastTimeUsed.millisecondsSinceEpoch > 0) ...[
+                SizedBox(height: 2),
+                Row(
+                  children: [
+                    Icon(Icons.access_time, size: 14, color: Colors.orange),
+                    SizedBox(width: 4),
+                    Text(
+                      'Last used: ${usageStats.formattedLastUsed}',
+                      style: TextStyle(
+                        color: Colors.orange[700],
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
           ],
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_showUsageStats && usageStats != null)
+              Container(
+                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: usageStats.foregroundTime.inMinutes > 0 
+                      ? Colors.green[100] 
+                      : Colors.grey[100],
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  usageStats.foregroundTime.inMinutes > 0 
+                      ? '${usageStats.foregroundTime.inMinutes}m' 
+                      : '0m',
+                  style: TextStyle(
+                    color: usageStats.foregroundTime.inMinutes > 0 
+                        ? Colors.green[800] 
+                        : Colors.grey[600],
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            SizedBox(width: 8),
             IconButton(
               icon: Icon(Icons.launch, color: Colors.blue),
-              onPressed: onLaunch,
+              onPressed: () => _launchApp(app.packageName),
               tooltip: 'Launch App',
             ),
-            if (!app.isSystemApp)
-              IconButton(
-                icon: Icon(Icons.delete, color: Colors.red),
-                onPressed: onUninstall,
-                tooltip: 'Uninstall App',
-              ),
           ],
         ),
-        onTap: onLaunch,
+        onTap: () => _showAppDetails(app, usageStats),
       ),
     );
+  }
+
+  Future<void> _launchApp(String packageName) async {
+    try {
+      final success = await _appListService.launchApp(packageName);
+      if (success) {
+        _showSuccessSnackBar('App launched successfully');
+      } else {
+        _showErrorSnackBar('Failed to launch app');
+      }
+    } catch (e) {
+      _showErrorSnackBar('Error launching app: $e');
+    }
+  }
+
+  void _showAppDetails(InstalledApp app, AppUsageStats? usageStats) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Row(
+          children: [
+            CircleAvatar(
+              backgroundColor: Colors.blue[100],
+              child: Text(
+                app.appName.isNotEmpty ? app.appName[0].toUpperCase() : '?',
+                style: TextStyle(
+                  color: Colors.blue[800],
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                app.appName,
+                style: TextStyle(fontSize: 18),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _buildDetailRow('Package Name', app.packageName),
+              _buildDetailRow('Version', app.versionName ?? 'Unknown'),
+              _buildDetailRow('Version Code', app.versionCode?.toString() ?? 'Unknown'),
+              _buildDetailRow('Install Date', _formatDate(app.installTime)),
+              _buildDetailRow('Last Update', _formatDate(app.lastUpdateTime)),
+              _buildDetailRow('Type', app.isSystemApp ? 'System App' : 'User App'),
+              
+              if (_showUsageStats && usageStats != null) ...[
+                Divider(),
+                Text(
+                  'Usage Statistics (Last $_usageStatsDays day${_usageStatsDays > 1 ? 's' : ''})',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
+                SizedBox(height: 8),
+                _buildDetailRow('Usage Time', usageStats.formattedUsageTime),
+                _buildDetailRow('Launch Count', usageStats.launchCount.toString()),
+                _buildDetailRow('Last Used', usageStats.formattedLastUsed),
+                if (usageStats.lastTimeUsed.millisecondsSinceEpoch > 0)
+                  _buildDetailRow('Last Used Date', _formatDate(usageStats.lastTimeUsed)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text('Close'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              _launchApp(app.packageName);
+            },
+            child: Text('Launch App'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDetailRow(String label, String value) {
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 100,
+            child: Text(
+              '$label:',
+              style: TextStyle(
+                fontWeight: FontWeight.w500,
+                color: Colors.grey[700],
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(
+                color: Colors.grey[800],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _formatDate(DateTime date) {
+    return '${date.day}/${date.month}/${date.year} ${date.hour}:${date.minute.toString().padLeft(2, '0')}';
   }
 }

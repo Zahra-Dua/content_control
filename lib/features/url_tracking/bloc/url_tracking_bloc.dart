@@ -3,19 +3,15 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'url_tracking_event.dart';
 import 'url_tracking_state.dart';
 import '../models/visited_url.dart';
-import 'package:content_control/services/local_storage_service.dart';
 import '../services/url_tracking_service.dart';
 
 class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
-  final LocalStorageService _storageService;
   final UrlTrackingService _urlTrackingService;
-  StreamSubscription<List<VisitedUrl>>? _urlStreamSubscription;
+  StreamSubscription<VisitedUrl>? _urlStreamSubscription;
 
   UrlTrackingBloc({
-    required LocalStorageService storageService,
     required UrlTrackingService urlTrackingService,
-  })  : _storageService = storageService,
-        _urlTrackingService = urlTrackingService,
+  })  : _urlTrackingService = urlTrackingService,
         super(const UrlTrackingInitial()) {
     
     on<LoadVisitedUrls>(_onLoadVisitedUrls);
@@ -35,20 +31,18 @@ class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
     try {
       emit(const UrlTrackingLoading());
       
-      // Load URLs from both storage service and URL tracking service
-      final storageUrls = await _storageService.getVisitedUrls();
+      // LOAD FROM LOCAL STORAGE - Proper list maintenance
       final trackingUrls = await _urlTrackingService.loadVisitedUrls();
       
-      // Combine and deduplicate URLs
+      // Load URLs from storage for proper list display
       final allUrls = <VisitedUrl>[];
-      final seenIds = <String>{};
       
-      for (final url in [...storageUrls, ...trackingUrls]) {
-        if (!seenIds.contains(url.id)) {
-          allUrls.add(url);
-          seenIds.add(url.id);
-        }
+      // Add URLs from local storage
+      for (final url in trackingUrls) {
+        allUrls.add(url);
       }
+      
+      print('📊 BLOC: Loaded ${allUrls.length} URLs from local storage');
       
       // Sort by visit time (newest first)
       allUrls.sort((a, b) => b.visitedAt.compareTo(a.visitedAt));
@@ -70,19 +64,50 @@ class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
   ) async {
     try {
       print('UrlTrackingBloc: Adding new URL: ${event.url.url}');
-      await _storageService.addVisitedUrl(event.url);
       
+      // ADD TO REAL-TIME LIST AND UPDATE STORAGE
       if (state is UrlTrackingLoaded) {
         final currentState = state as UrlTrackingLoaded;
-        final updatedUrls = List<VisitedUrl>.from(currentState.visitedUrls)
-          ..insert(0, event.url);
         
-        print('UrlTrackingBloc: Updated URLs list with ${updatedUrls.length} items');
+        // ADD NEW URL to existing list
+        final updatedUrls = List<VisitedUrl>.from(currentState.visitedUrls);
+        
+        // Check if URL already exists (prevent duplicates)
+        final exists = updatedUrls.any((existingUrl) => existingUrl.url == event.url.url);
+        if (!exists) {
+          updatedUrls.insert(0, event.url); // Add at the beginning
+          print('UrlTrackingBloc: Added new URL to list: ${event.url.url}');
+          
+          // Update local storage
+          try {
+            await _urlTrackingService.localStorage.addVisitedUrl(event.url);
+            print('💾 Bloc: URL saved to local storage: ${event.url.url}');
+          } catch (e) {
+            print('⚠️ Bloc: Error saving to storage: $e');
+          }
+        } else {
+          print('UrlTrackingBloc: URL already exists, skipping: ${event.url.url}');
+        }
+        
+        // NO LIMIT - Keep all URLs for complete tracking
+        // Removed URL limit to track unlimited URLs
+        
         emit(currentState.copyWith(visitedUrls: updatedUrls));
       } else {
-        // If not in loaded state, reload all URLs
-        print('UrlTrackingBloc: Not in loaded state, reloading URLs');
-        add(const LoadVisitedUrls());
+        // If not in loaded state, start with new URL
+        print('UrlTrackingBloc: Starting with new URL');
+        emit(UrlTrackingLoaded(
+          visitedUrls: [event.url],
+          hasPermissions: true,
+        ));
+        
+        // Save to storage
+        try {
+          await _urlTrackingService.localStorage.addVisitedUrl(event.url);
+          print('💾 Bloc: Initial URL saved to storage: ${event.url.url}');
+        } catch (e) {
+          print('⚠️ Bloc: Error saving initial URL: $e');
+        }
       }
     } catch (e) {
       print('UrlTrackingBloc: Error adding visited URL: $e');
@@ -95,13 +120,15 @@ class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
     Emitter<UrlTrackingState> emit,
   ) async {
     try {
-      await _storageService.updateUrlBlockStatus(event.urlId, event.isBlocked);
-      
+      // UPDATE UI STATE AND STORAGE
       if (state is UrlTrackingLoaded) {
         final currentState = state as UrlTrackingLoaded;
         final updatedUrls = currentState.visitedUrls.map((url) {
           if (url.id == event.urlId) {
-            return url.copyWith(isBlocked: event.isBlocked);
+            final updatedUrl = url.copyWith(isBlocked: event.isBlocked);
+            // Update in storage
+            _urlTrackingService.localStorage.updateVisitedUrl(updatedUrl);
+            return updatedUrl;
           }
           return url;
         }).toList();
@@ -118,13 +145,15 @@ class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
     Emitter<UrlTrackingState> emit,
   ) async {
     try {
-      await _storageService.deleteVisitedUrl(event.urlId);
-      
+      // UPDATE UI STATE AND STORAGE
       if (state is UrlTrackingLoaded) {
         final currentState = state as UrlTrackingLoaded;
         final updatedUrls = currentState.visitedUrls
             .where((url) => url.id != event.urlId)
             .toList();
+        
+        // Delete from storage
+        await _urlTrackingService.localStorage.deleteVisitedUrl(event.urlId);
         
         emit(currentState.copyWith(visitedUrls: updatedUrls));
       }
@@ -146,14 +175,11 @@ class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
 
       await _urlTrackingService.startTracking();
       
-      // Listen to URL updates from the service
+      // Listen to URL updates from the service - ONE URL AT A TIME
       _urlStreamSubscription?.cancel();
-      _urlStreamSubscription = _urlTrackingService.urlStream.listen((urls) {
-        print('UrlTrackingBloc: Received ${urls.length} URLs from service stream');
-        for (final url in urls) {
-          print('UrlTrackingBloc: Processing URL from stream: ${url.url}');
-          add(AddVisitedUrl(url));
-        }
+      _urlStreamSubscription = _urlTrackingService.urlStream.listen((visitedUrl) {
+        print('UrlTrackingBloc: Processing URL from stream: ${visitedUrl.url}');
+        add(AddVisitedUrl(visitedUrl));
       });
 
       if (state is UrlTrackingLoaded) {

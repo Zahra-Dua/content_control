@@ -1,6 +1,13 @@
 package com.example.content_control
 
 import android.content.Intent
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -45,13 +52,26 @@ class UrlBlockingVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "VPN Service started")
+        // Ensure VPN interface is actually established
+        if (!isRunning.get()) {
+            val ok = startVpn()
+            Log.d(TAG, "startVpn invoked from onStartCommand -> $ok")
+        }
         return START_STICKY
     }
 
     override fun onRevoke() {
         super.onRevoke()
         Log.d(TAG, "VPN Service revoked")
+        // Attempt to keep service running unless explicitly stopped by user
         stopVpn()
+        val prefs = getSharedPreferences("content_control_prefs", Context.MODE_PRIVATE)
+        val shouldRestart = prefs.getBoolean("tracking_enabled", false)
+        if (shouldRestart) {
+            Log.d(TAG, "Revoke received but tracking enabled; restarting service")
+            val intent = Intent(this, UrlBlockingVpnService::class.java)
+            startForegroundService(intent)
+        }
     }
 
     fun startVpn(): Boolean {
@@ -61,6 +81,7 @@ class UrlBlockingVpnService : VpnService() {
         }
 
         try {
+            startAsForeground()
             val builder = Builder()
                 .setSession("Content Control VPN")
                 .addAddress("10.0.0.2", 32)
@@ -83,6 +104,32 @@ class UrlBlockingVpnService : VpnService() {
             Log.e(TAG, "Error starting VPN: ${e.message}")
             return false
         }
+    }
+
+    private fun startAsForeground() {
+        val channelId = "content_control_monitor"
+        val channelName = "Content Control Monitoring"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (nm.getNotificationChannel(channelId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, channelName, NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+        }
+        val intent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this, 0, intent,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        )
+        val notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Content Control active")
+            .setContentText("Monitoring network to detect visited domains")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+        startForeground(1, notification)
     }
 
     fun stopVpn() {
@@ -145,6 +192,8 @@ class UrlBlockingVpnService : VpnService() {
                     output.write(blockedResponse)
                     return
                 }
+                // Also emit domain queries as URL candidates for higher accuracy
+                // Do not emit DNS domain candidates as visited URLs; only use for blocking
             }
             
             // Forward non-blocked packets
@@ -158,22 +207,142 @@ class UrlBlockingVpnService : VpnService() {
 
     private fun handleTcpPacket(packet: ByteBuffer, output: FileOutputStream) {
         try {
-            // For TCP, we need to check the destination IP
-            val destIp = getDestinationIp(packet)
-            if (destIp != null && isIpBlocked(destIp)) {
-                Log.d(TAG, "Blocking TCP connection to: $destIp")
-                // Drop the packet (don't forward)
-                return
-            }
-            
-            // Forward non-blocked packets
-            val packetArray = ByteArray(packet.remaining())
-            packet.get(packetArray)
-            output.write(packetArray)
+          // Basic header parsing
+          val ipHeaderLen = (packet.get(0).toInt() and 0x0F) * 4
+          val tcpStart = ipHeaderLen
+          if (packet.limit() < tcpStart + 20) {
+              // Invalid TCP header; forward as-is
+              val packetArray = ByteArray(packet.remaining())
+              packet.get(packetArray)
+              output.write(packetArray)
+              return
+          }
+
+          val destPort = ((packet.get(tcpStart + 2).toInt() and 0xFF) shl 8) or (packet.get(tcpStart + 3).toInt() and 0xFF)
+          val dataOffset = ((packet.get(tcpStart + 12).toInt() ushr 4) and 0x0F) * 4
+          val payloadOffset = tcpStart + dataOffset
+          val payloadLen = packet.limit() - payloadOffset
+
+          // Block by IP if configured
+          val destIp = getDestinationIp(packet)
+          if (destIp != null && isIpBlocked(destIp)) {
+              Log.d(TAG, "Blocking TCP connection to: $destIp:$destPort")
+              return
+          }
+
+          // Try to extract domain from TLS SNI or HTTP Host header
+          if (payloadLen > 0) {
+              try {
+                  val domain = when (destPort) {
+                      443 -> extractSni(packet, payloadOffset, payloadLen)
+                      80 -> extractHttpHost(packet, payloadOffset, payloadLen)
+                      else -> null
+                  }
+                  // Do not emit VPN domain candidates to URL list; only use for blocking
+              } catch (e: Exception) {
+                  Log.e(TAG, "Error extracting domain from TCP: ${e.message}")
+              }
+          }
+
+          // Forward packet unchanged (simple passthrough)
+          val packetArray = ByteArray(packet.remaining())
+          packet.get(packetArray)
+          output.write(packetArray)
         } catch (e: Exception) {
             Log.e(TAG, "Error handling TCP packet: ${e.message}")
         }
     }
+
+  private fun extractHttpHost(packet: ByteBuffer, offset: Int, length: Int): String? {
+      return try {
+          val arr = ByteArray(length)
+          val oldPos = packet.position()
+          packet.position(offset)
+          packet.get(arr, 0, length)
+          packet.position(oldPos)
+          val text = String(arr, Charsets.ISO_8859_1)
+          val idx = text.indexOf("\r\nHost:", ignoreCase = true).let { if (it >= 0) it else text.indexOf("Host:", ignoreCase = true) }
+          if (idx >= 0) {
+              val start = text.indexOf(':', idx) + 1
+              if (start > 0) {
+                  val end = text.indexOf('\r', start).let { if (it >= 0) it else text.indexOf('\n', start) }
+                  val host = if (end > start) text.substring(start, end).trim() else text.substring(start).trim()
+                  if (host.isNotEmpty()) host else null
+              } else null
+          } else null
+      } catch (_: Exception) { null }
+  }
+
+  private fun extractSni(packet: ByteBuffer, offset: Int, length: Int): String? {
+      // Minimal TLS ClientHello SNI parser
+      try {
+          val oldPos = packet.position()
+          packet.position(offset)
+          if (length < 5) { packet.position(oldPos); return null }
+          val contentType = packet.get().toInt() and 0xFF
+          if (contentType != 22) { packet.position(oldPos); return null } // handshake
+          // Skip version (2) and record length (2)
+          packet.get(); packet.get(); packet.get(); packet.get()
+          if (packet.remaining() < 4) { packet.position(oldPos); return null }
+          val handshakeType = packet.get().toInt() and 0xFF
+          if (handshakeType != 1) { packet.position(oldPos); return null } // client hello
+          // Skip handshake length (3), version (2)
+          packet.get(); packet.get(); packet.get(); packet.get(); packet.get()
+          // Skip random (32)
+          packet.position(packet.position() + 32)
+          // Session ID
+          if (packet.remaining() < 1) { packet.position(oldPos); return null }
+          val sessionIdLen = packet.get().toInt() and 0xFF
+          if (packet.remaining() < sessionIdLen) { packet.position(oldPos); return null }
+          packet.position(packet.position() + sessionIdLen)
+          // Cipher suites
+          if (packet.remaining() < 2) { packet.position(oldPos); return null }
+          val cipherLen = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+          if (packet.remaining() < cipherLen) { packet.position(oldPos); return null }
+          packet.position(packet.position() + cipherLen)
+          // Compression methods
+          if (packet.remaining() < 1) { packet.position(oldPos); return null }
+          val compLen = packet.get().toInt() and 0xFF
+          if (packet.remaining() < compLen) { packet.position(oldPos); return null }
+          packet.position(packet.position() + compLen)
+          // Extensions
+          if (packet.remaining() < 2) { packet.position(oldPos); return null }
+          val extLen = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+          var read = 0
+          while (read + 4 <= extLen && packet.remaining() >= 4) {
+              val extType = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+              val extSize = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+              read += 4
+              if (packet.remaining() < extSize) break
+              if (extType == 0) {
+                  // SNI
+                  if (extSize < 5) break
+                  val sniListLen = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+                  if (packet.remaining() < sniListLen) break
+                  val nameType = packet.get().toInt() and 0xFF
+                  val nameLen = ((packet.get().toInt() and 0xFF) shl 8) or (packet.get().toInt() and 0xFF)
+                  if (nameType == 0 && nameLen > 0 && packet.remaining() >= nameLen) {
+                      val nameBytes = ByteArray(nameLen)
+                      packet.get(nameBytes)
+                      val host = String(nameBytes)
+                      packet.position(oldPos)
+                      return host
+                  } else {
+                      // Skip remaining
+                      packet.position(packet.position() + (sniListLen - 3))
+                  }
+              } else {
+                  // Skip this extension
+                  packet.position(packet.position() + extSize)
+              }
+              read += extSize
+          }
+          packet.position(oldPos)
+          return null
+      } catch (e: Exception) {
+          return null
+      }
+  }
 
     private fun parseDnsQuery(packet: ByteBuffer): String? {
         try {

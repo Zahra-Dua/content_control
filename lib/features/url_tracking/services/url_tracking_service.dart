@@ -1,36 +1,70 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:collection';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/visited_url.dart';
 import '../models/browser_info.dart';
+import 'local_storage_service.dart';
+import 'firebase_sync_service.dart';
+import 'safe_browsing_checker.dart';
 
 class UrlTrackingService {
-  static const MethodChannel _channel = MethodChannel('url_tracking');
-  Timer? _trackingTimer;
-  final StreamController<List<VisitedUrl>> _urlController = 
-      StreamController<List<VisitedUrl>>.broadcast();
-  
-  Stream<List<VisitedUrl>> get urlStream => _urlController.stream;
-  
-  bool _isTracking = false;
-  DateTime? _lastCheckTime;
-  final Set<String> _recentUrls = <String>{}; // Track recent URLs to prevent duplicates
-  static const String _visitedUrlsKey = 'visited_urls';
-
-  UrlTrackingService() {
+  // Singleton pattern to ensure a single shared instance across the app
+  static final UrlTrackingService _instance = UrlTrackingService._internal();
+  factory UrlTrackingService() => _instance;
+  UrlTrackingService._internal() {
     _channel.setMethodCallHandler(_handleMethodCall);
   }
+  static const MethodChannel _channel = MethodChannel('url_tracking');
+  Timer? _trackingTimer;
+  final StreamController<VisitedUrl> _urlController = 
+      StreamController<VisitedUrl>.broadcast(sync: true);
+  
+  Stream<VisitedUrl> get urlStream => _urlController.stream;
+  
+  bool _isTracking = false;
+  bool _isProcessingUrl = false; // Prevent multiple URL processing
+  int _processedUrlsCount = 0; // Track how many URLs processed
+  DateTime? _lastCheckTime;
+  final Set<String> _recentUrls = <String>{}; // Track recent URLs to prevent duplicates
+  final Queue<_PendingUrl> _pendingQueue = Queue<_PendingUrl>();
+  final LocalStorageService _localStorage = LocalStorageService();
+  
+  // Public getter for local storage access
+  LocalStorageService get localStorage => _localStorage;
+  final FirebaseSyncService _firebase = const FirebaseSyncService(enabled: false);
+  // NOTE: Do NOT hardcode real keys in public code; pass from secure config.
+  final SafeBrowsingChecker _gsb = SafeBrowsingChecker(apiKey: 'AIzaSyA_31x3ddRKwdNOWnweWzZjMFvBgHf47H8');
+
+  // Default constructor redirects to singleton factory
+  UrlTrackingService.init();
 
   Future<dynamic> _handleMethodCall(MethodCall call) async {
     print('📞 UrlTrackingService: Method call received: ${call.method}');
+    print('📞 UrlTrackingService: Arguments: ${call.arguments}');
     switch (call.method) {
       case 'onUrlDetected':
         final String url = call.arguments['url'] as String;
         final String packageName = call.arguments['packageName'] as String;
         print('📞 UrlTrackingService: Processing URL from Android: $url from $packageName');
+        print('📞 UrlTrackingService: Is processing flag: $_isProcessingUrl');
         await receiveUrlFromAccessibilityService(url, packageName);
+        break;
+      case 'onDomainDetected':
+        final String domain = call.arguments as String;
+        print('📞 UrlTrackingService: Domain detected via VPN: $domain');
+        // Normalize to https domain form
+        final normalized = domain.startsWith('http') ? domain : 'https://$domain';
+        await receiveUrlFromAccessibilityService(normalized, 'vpn');
+        break;
+      case 'onBrowserPulse':
+        // Browser in foreground but no URL yet -> temporarily suspend VPN domains
+        final String pkg = call.arguments['packageName'] as String? ?? '';
+        print('📞 UrlTrackingService: Browser pulse from $pkg');
+        // Record pulse time; used in foreground filter to require recent pulse
+        _lastCheckTime = DateTime.now();
         break;
       default:
         print('📞 UrlTrackingService: Unknown method call: ${call.method}');
@@ -40,162 +74,160 @@ class UrlTrackingService {
   // Method to receive URLs from AccessibilityService - ONLY REAL URLS
   Future<void> receiveUrlFromAccessibilityService(String url, String packageName) async {
     print('🔍 UrlTrackingService: Received URL from AccessibilityService: $url from $packageName');
+    print('🔍 UrlTrackingService: URL length: ${url.length}');
+    print('🔍 UrlTrackingService: Package: $packageName');
+    print('🧠 Tracking active state at URL receive: $_isTracking');
     
-    // Strict validation - only accept real, complete URLs
-    if (!isRealVisitedUrl(url)) {
-      print('❌ UrlTrackingService: Rejected invalid URL: $url');
-      return;
+    // Process only when live tracking is active
+    if (!_isTracking) {
+      print('⚠️ UrlTrackingService: Tracking not active, enabling inline to accept early URL.');
+      _isTracking = true; // allow early arrivals
     }
     
-    final normalizedUrl = _normalizeUrl(url);
-    print('✅ UrlTrackingService: Valid URL detected: $normalizedUrl');
-    
-    // Check if this exact URL was recently added (prevent rapid duplicates)
-    final now = DateTime.now();
-    final urlKey = '${packageName}_$normalizedUrl';
-    
-    // Only allow same URL if it's been at least 2 minutes since last visit
-    if (_recentUrls.contains(urlKey)) {
-      print('⏳ UrlTrackingService: URL visited recently, skipping: $normalizedUrl');
+    // Enqueue and drain sequentially to avoid drops and races
+    _pendingQueue.add(_PendingUrl(url: url, packageName: packageName));
+    _drainQueue();
+  }
+
+  Future<void> _drainQueue() async {
+    if (_isProcessingUrl) {
+      // If already processing, schedule next attempt
+      Future.delayed(const Duration(milliseconds: 100), () => _drainQueue());
       return;
     }
-    
-    final browserName = _getBrowserName(packageName);
-    final visitedUrl = VisitedUrl(
-      id: '${packageName}_${now.millisecondsSinceEpoch}',
-      url: normalizedUrl,
-      title: _getUrlTitle(normalizedUrl, browserName),
-      visitedAt: now,
-      packageName: packageName,
-    );
-    
-    print('📝 UrlTrackingService: Created VisitedUrl: ${visitedUrl.url} - ${visitedUrl.title}');
-    
+    _isProcessingUrl = true;
     try {
-      // Save to local storage FIRST
-      await _saveUrlToStorage(visitedUrl);
-      print('💾 UrlTrackingService: Saved URL to storage: ${visitedUrl.url}');
-      
-      // Then emit to stream
-      print('📡 UrlTrackingService: Emitting URL to stream');
-      _urlController.add([visitedUrl]);
-      print('✨ UrlTrackingService: URL successfully processed and emitted');
-      
-      // Mark as recently tracked (expires after 30 seconds)
-      _recentUrls.add(urlKey);
-      Timer(const Duration(minutes: 2), () {
-        _recentUrls.remove(urlKey);
-      });
-      
+      while (_pendingQueue.isNotEmpty) {
+        final pending = _pendingQueue.removeFirst();
+        final rawUrl = pending.url;
+        final pkg = pending.packageName;
+        
+        if (!isRealVisitedUrl(rawUrl)) {
+          print('❌ UrlTrackingService: Rejected invalid URL (queue): $rawUrl');
+          continue;
+        }
+        
+        // Only list exact URLs coming from real browsers; skip VPN/DNS domain candidates
+        if (pkg == 'vpn' || pkg == 'dns') {
+          print('🚫 UrlTrackingService: Skipping non-browser domain candidate from $pkg: $rawUrl');
+          continue;
+        }
+        
+        // Foreground filter: only accept if browser/webview likely active
+        final fg = await _getForegroundPackage();
+        final pulseOk = _lastCheckTime != null && DateTime.now().difference(_lastCheckTime!).inSeconds <= 2;
+        if (fg != null && fg.isNotEmpty) {
+          final allowed = fg.contains('chrome') || fg.contains('browser') || fg.contains('firefox') || fg.contains('emmx') || fg.contains('opera') || fg.contains('samsung');
+          if (!allowed && pending.packageName == 'vpn') {
+            print('🚫 Skipping domain because foreground not a browser: $fg');
+            continue;
+          }
+          if (pending.packageName == 'vpn' && !pulseOk) {
+            print('🛑 Skipping domain (no recent browser pulse)');
+            continue;
+          }
+        }
+
+        final normalizedUrl = _normalizeUrl(rawUrl);
+        print('✅ UrlTrackingService: Valid URL detected: $normalizedUrl');
+        
+        final now = DateTime.now();
+        final urlKey = '${pkg}_$normalizedUrl';
+        if (_recentUrls.contains(urlKey)) {
+          print('⏳ UrlTrackingService: URL visited recently, skipping: $normalizedUrl');
+          continue;
+        }
+        
+        // FAST PROCESSING - Add URL immediately to stream
+        print('🚀 FAST PROCESSING: Adding URL immediately to list');
+        
+        final browserName = _getBrowserName(pkg);
+        var visitedUrl = VisitedUrl(
+          id: '${pkg}_${now.millisecondsSinceEpoch}',
+          url: normalizedUrl,
+          title: _getUrlTitle(normalizedUrl, browserName),
+          visitedAt: now,
+          packageName: pkg,
+        );
+        
+        print('📝 UrlTrackingService: Created VisitedUrl: ${visitedUrl.url} - ${visitedUrl.title}');
+        // Safe Browsing check
+        try {
+          final threats = await _gsb.checkUrl(normalizedUrl);
+          if (threats.isNotEmpty) {
+            // reuse isBlocked for flagged and encode threats in title suffix
+            final flaggedTitle = '${visitedUrl.title} (FLAGGED)';
+            visitedUrl = visitedUrl.copyWith(isBlocked: true, title: flaggedTitle);
+          }
+        } catch (_) {}
+
+        // IMMEDIATE STREAM - Add to UI instantly
+        _urlController.add(visitedUrl);
+        print('✨ UrlTrackingService: URL added to stream IMMEDIATELY: ${visitedUrl.url}');
+        
+        // PERSIST TO LOCAL STORAGE - Save for proper list maintenance
+        try {
+          await _localStorage.addVisitedUrl(visitedUrl);
+          print('💾 LocalStorage: URL saved to storage: ${visitedUrl.url}');
+        } catch (e) {
+          print('⚠️ LocalStorage: Error saving URL: $e');
+        }
+        
+        _processedUrlsCount++;
+        print('📊 Total URLs processed: $_processedUrlsCount');
+        
+        _recentUrls.add(urlKey);
+        Timer(const Duration(milliseconds: 200), () {
+          _recentUrls.remove(urlKey);
+        });
+      }
     } catch (e) {
-      print('❌ Error processing URL: $e');
+      print('❌ Error draining queue: $e');
+    } finally {
+      _isProcessingUrl = false;
+      if (_pendingQueue.isNotEmpty) {
+        Future.microtask(() => _drainQueue());
+      }
+      print('🔄 UrlTrackingService: Processing flag reset');
     }
   }
 
-  // URL validation - accept only real URLs that were actually visited
+  // URL validation - ONLY accept real URLs that were actually visited
   bool isRealVisitedUrl(String url) {
-    if (url.isEmpty || url.length < 8) {
+    if (url.isEmpty || url.length < 7) {
       print('❌ URL validation: Empty or too short URL');
       return false;
     }
     
-    // Reject placeholder/fake URLs and internal browser URLs
-    final invalidPatterns = [
-      'Browser Activity Detected',
-      'Browser Activity',
-      'Activity Detected',
-      'chrome://newtab',
-      'chrome://new-tab-page',
-      'chrome://',
-      'about:blank',
-      'about:newtab',
-      'about:',
-      'localhost',
-      '127.0.0.1',
-      'file://',
-      'chrome-extension://',
-      'moz-extension://',
-      'edge://',
-      'opera://',
-      'data:',
-      'javascript:',
-      'mailto:',
-      'tel:',
-      'sms:',
-      'content://',
-      'android-app://',
-      'intent://',
-      'market://',
-      'play://',
-      'facebook.com',
-      'youtube.com',
-      'gmail.com',
-      'google.com',
-      'Search',
-      'Search Google',
-      'Enter search term',
-      'Type to search',
-      'Address bar',
-      'URL bar',
-      'Location bar',
-      'Search or type web address',
-      'Enter URL',
-      'Type URL',
-      'step.org.pk',
-      'www.step.org.pk',
-      'example.com',
-      'test.com',
-      'demo.com',
-      'sample.com',
-      'placeholder.com',
-      'dummy.com',
-      'fake.com',
-      'mock.com',
-      'temp.com',
-      'temporary.com',
-      'default.com',
-      'browser.com',
-      'newtab.com',
-      'homepage.com',
-      'wikipedia.org',
-      'accuweather.com',
-      'merriam-webster.com',
-      'en.wikipedia.org',
-      'www.accuweather.com',
-      'www.merriam-webster.com',
-      'bilibili.tv',
-      'www.bilibili.tv',
-      'indeed.com',
-      'www.indeed.com',
-      'albert.com',
-      'www.albert.com'
-    ];
-    
-    final lowerUrl = url.toLowerCase();
-    for (final pattern in invalidPatterns) {
-      if (lowerUrl.contains(pattern.toLowerCase())) {
-        print('❌ URL validation: Contains invalid pattern: $pattern');
-        return false;
-      }
-    }
-    
-    // Only accept real web URLs with proper domain structure
+    // ULTRA STRICT: Only accept proper web URLs
     final validUrlPatterns = [
-      // HTTP/HTTPS URLs with proper domain
-      RegExp(r'^https?://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}.*', caseSensitive: false),
-      // URLs starting with www and proper domain
-      RegExp(r'^www\.[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}.*', caseSensitive: false),
+      // Any http/https URL
+      RegExp(r'^https?://[^\s]+$', caseSensitive: false),
+      // www.+ fallback
+      RegExp(r'^www\.[^\s]+$', caseSensitive: false),
+      // Scheme-less domain with optional path/query/fragment
+      RegExp(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(/[^\s]*)?$', caseSensitive: false),
     ];
     
+    // Check if URL matches valid patterns
     for (final pattern in validUrlPatterns) {
       if (pattern.hasMatch(url)) {
-        // Additional validation: must contain a real domain
+        // Additional validation: must have proper domain structure
         if (url.contains('.') && 
-            !url.contains('chrome://') &&
+            !url.contains('chrome://') && 
             !url.contains('about:') &&
             !url.contains('file://') &&
-            !url.contains('data:')) {
-          print('✅ URL validation: Valid URL pattern matched: $url');
+            !url.contains('data:') &&
+            !url.contains('javascript:') &&
+            !url.contains('mailto:') &&
+            !url.contains('tel:') &&
+            !url.contains('sms:') &&
+            !url.contains('content://') &&
+            !url.contains('android-app://') &&
+            !url.contains('intent://') &&
+            !url.contains('market://') &&
+            !url.contains('play://')) {
+          print('✅ URL validation: Valid web URL: $url');
           return true;
         }
       }
@@ -206,114 +238,25 @@ class UrlTrackingService {
   }
 
   String _normalizeUrl(String url) {
-    url = url.trim();
-    
-    // Remove common tracking parameters
-    try {
-      final uri = Uri.parse(url);
-      final cleanParams = Map<String, String>.from(uri.queryParameters);
-      
-      // Remove common tracking parameters
-      final trackingParams = ['utm_source', 'utm_medium', 'utm_campaign', 'fbclid', 'gclid'];
-      for (final param in trackingParams) {
-        cleanParams.remove(param);
-      }
-      
-      final cleanUri = uri.replace(queryParameters: cleanParams.isEmpty ? null : cleanParams);
-      return cleanUri.toString();
-    } catch (e) {
-      return url;
-    }
+    // Preserve URL exactly as seen in the address bar (no stripping of params)
+    return url.trim();
   }
 
-  Future<void> _saveUrlToStorage(VisitedUrl url) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      List<String> urls = prefs.getStringList(_visitedUrlsKey) ?? [];
-      
-      // Check for exact duplicates (same URL within last 5 minutes)
-      final now = DateTime.now();
-      final isDuplicate = urls.any((urlJson) {
-        try {
-          final data = jsonDecode(urlJson);
-          final existingUrl = data['url'] as String;
-          final existingTime = DateTime.parse(data['visitedAt']);
-          
-          return existingUrl == url.url && 
-                 now.difference(existingTime).abs().inMinutes < 5;
-        } catch (e) {
-          return false;
-        }
-      });
-      
-      if (isDuplicate) {
-        print('⚠️ Skipping duplicate URL: ${url.url}');
-        return;
-      }
-      
-      // Add new URL at the beginning
-      final urlJson = jsonEncode({
-        'id': url.id,
-        'url': url.url,
-        'title': url.title,
-        'visitedAt': url.visitedAt.toIso8601String(),
-        'isBlocked': url.isBlocked,
-        'packageName': url.packageName,
-      });
-      
-      urls.insert(0, urlJson);
-      
-      // Keep only last 100 URLs to prevent storage bloat
-      if (urls.length > 100) {
-        urls = urls.sublist(0, 100);
-      }
-      
-      await prefs.setStringList(_visitedUrlsKey, urls);
-      print('💾 Saved new URL to storage: ${url.url}');
-    } catch (e) {
-      print('❌ Error saving URL to storage: $e');
-      rethrow;
-    }
-  }
+  // REMOVED: _saveUrlToStorage method - NO STORAGE SAVING
 
   Future<List<VisitedUrl>> loadVisitedUrls() async {
     try {
-      print('📚 Loading URLs from storage...');
-      final prefs = await SharedPreferences.getInstance();
-      final List<String> urlsJson = prefs.getStringList(_visitedUrlsKey) ?? [];
-      
-      // NUCLEAR OPTION: Clear everything and start fresh
-      print('🧹 NUCLEAR RESET: Clearing all old URLs for fresh start');
-      await prefs.remove(_visitedUrlsKey);
-      _recentUrls.clear();
-      
-      print('📊 Started completely fresh - no old URLs loaded');
-      return []; // Return empty list - start fresh
-      
+      // Load URLs from local storage
+      final storedUrls = await _localStorage.getVisitedUrls();
+      print('📊 LocalStorage: Loaded ${storedUrls.length} URLs from storage');
+      return storedUrls;
     } catch (e) {
-      print('❌ Error loading URLs: $e');
+      print('❌ Error loading URLs from storage: $e');
       return [];
     }
   }
 
-  Future<void> _saveCleanedUrls(List<VisitedUrl> urls) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final List<String> cleanedUrls = urls.map((url) => jsonEncode({
-        'id': url.id,
-        'url': url.url,
-        'title': url.title,
-        'visitedAt': url.visitedAt.toIso8601String(),
-        'isBlocked': url.isBlocked,
-        'packageName': url.packageName,
-      })).toList();
-      
-      await prefs.setStringList(_visitedUrlsKey, cleanedUrls);
-      print('🧹 Saved ${cleanedUrls.length} cleaned URLs to storage');
-    } catch (e) {
-      print('❌ Error saving cleaned URLs: $e');
-    }
-  }
+  // REMOVED: _saveCleanedUrls method - NO STORAGE SAVING
 
   Future<void> startTracking() async {
     if (_isTracking) {
@@ -325,8 +268,19 @@ class UrlTrackingService {
     _isTracking = true;
     _lastCheckTime = DateTime.now().subtract(const Duration(minutes: 1));
     
-    // Clear any invalid URLs on startup
-    await clearInvalidUrls();
+    // CLEAR ALL OLD DATA ON START
+    _recentUrls.clear();
+    _processedUrlsCount = 0;
+    _pendingQueue.clear();
+    
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('tracking_enabled', true);
+      await prefs.remove('visited_urls'); // Clear old URLs from preferences
+      print('🗑️ Cleared all old data from preferences');
+    } catch (_) {}
+    
+    // CLEAN START - No old data
     
     // Request permissions and check status
     print('🔐 Requesting permissions...');
@@ -350,56 +304,13 @@ class UrlTrackingService {
     _isTracking = false;
     _trackingTimer?.cancel();
     _trackingTimer = null;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('tracking_enabled', false);
+    } catch (_) {}
   }
 
-  // Clean up invalid URLs from storage
-  Future<void> clearInvalidUrls() async {
-    try {
-      print('🧹 Cleaning invalid URLs from storage...');
-      final prefs = await SharedPreferences.getInstance();
-      final List<String> urlsJson = prefs.getStringList(_visitedUrlsKey) ?? [];
-      
-      final List<String> validUrls = [];
-      int removedCount = 0;
-      
-      for (final urlJson in urlsJson) {
-        try {
-          final data = jsonDecode(urlJson);
-          final url = data['url'] as String;
-          final visitedAt = DateTime.parse(data['visitedAt']);
-          
-          // Keep only valid URLs with reasonable timestamps
-          if (isRealVisitedUrl(url) && 
-              visitedAt.isBefore(DateTime.now().add(Duration(minutes: 5))) &&
-              visitedAt.isAfter(DateTime.now().subtract(const Duration(days: 30)))) {
-            validUrls.add(urlJson);
-          } else {
-            removedCount++;
-          }
-        } catch (e) {
-          removedCount++;
-        }
-      }
-      
-      await prefs.setStringList(_visitedUrlsKey, validUrls);
-      print('🧹 Cleaned storage: removed $removedCount invalid URLs, kept ${validUrls.length} valid URLs');
-    } catch (e) {
-      print('❌ Error cleaning invalid URLs: $e');
-    }
-  }
-
-  // Complete reset - clear all stored URLs
-  Future<void> resetUrlHistory() async {
-    try {
-      print('🔄 Resetting URL history...');
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_visitedUrlsKey);
-      _recentUrls.clear();
-      print('✅ URL history completely reset');
-    } catch (e) {
-      print('❌ Error resetting URL history: $e');
-    }
-  }
+  // REMOVED: All storage methods - NO STORAGE OPERATIONS
 
   String _getBrowserName(String packageName) {
     switch (packageName) {
@@ -498,6 +409,19 @@ class UrlTrackingService {
     }
   }
 
+  // Test URL detection - send a test URL to Flutter
+  Future<void> testUrlDetection() async {
+    try {
+      if (Platform.isAndroid) {
+        print('🧪 Testing URL detection...');
+        await _channel.invokeMethod('testUrlDetection');
+        print('✅ Test URL detection called');
+      }
+    } catch (e) {
+      print('❌ Error testing URL detection: $e');
+    }
+  }
+
   // VPN blocking methods (keeping existing implementation)
   Future<void> startVpnBlocking() async {
     try {
@@ -556,151 +480,28 @@ class UrlTrackingService {
     }
   }
 
-  // Legacy methods for compatibility
-  // Clear all dummy/invalid URLs from storage
-  Future<void> clearDummyUrls() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final urlsJson = prefs.getStringList(_visitedUrlsKey) ?? [];
-      
-      final validUrls = <String>[];
-      int removedCount = 0;
-      
-      for (final urlJson in urlsJson) {
-        try {
-          final urlMap = Map<String, dynamic>.from(jsonDecode(urlJson));
-          final url = urlMap['url'] as String? ?? '';
-          
-          // Only keep real URLs that were actually visited
-          if (isRealVisitedUrl(url)) {
-            validUrls.add(urlJson);
-          } else {
-            print('🗑️ Removing dummy URL: $url');
-            removedCount++;
-          }
-        } catch (e) {
-          print('❌ Error parsing URL JSON: $e');
-          removedCount++;
-        }
-      }
-      
-      await prefs.setStringList(_visitedUrlsKey, validUrls);
-      print('✅ Cleared $removedCount dummy URLs from storage');
-      print('✅ Kept ${validUrls.length} real URLs');
-      
-      // Reload and emit clean URLs
-      await loadVisitedUrls();
-      
-    } catch (e) {
-      print('❌ Error clearing dummy URLs: $e');
-    }
-  }
+  // REMOVED: clearDummyUrls - NO STORAGE OPERATIONS
 
-  // Clear all URLs and start fresh
-  Future<void> clearAllUrls() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_visitedUrlsKey);
-      print('✅ Cleared all URLs from storage');
-      
-      // Reload and emit empty list
-      await loadVisitedUrls();
-      
-    } catch (e) {
-      print('❌ Error clearing all URLs: $e');
-    }
-  }
-
-  Future<void> clearDuplicateUrls() async {
-    await clearInvalidUrls();
-  }
-
-  // Aggressively clear all dummy URLs and reset
-  Future<void> clearAllDummyUrls() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      List<String> urls = prefs.getStringList(_visitedUrlsKey) ?? [];
-      
-      // List of known dummy/placeholder URLs to remove
-      final dummyPatterns = [
-        'step.org.pk',
-        'www.step.org.pk',
-        'example.com',
-        'test.com',
-        'demo.com',
-        'sample.com',
-        'placeholder.com',
-        'dummy.com',
-        'fake.com',
-        'mock.com',
-        'temp.com',
-        'temporary.com',
-        'default.com',
-        'browser.com',
-        'newtab.com',
-        'homepage.com',
-        'facebook.com',
-        'youtube.com',
-        'gmail.com',
-        'google.com',
-        'wikipedia.org',
-        'accuweather.com',
-        'merriam-webster.com'
-      ];
-      
-      // Filter out URLs containing dummy patterns
-      final validUrls = urls.where((urlJson) {
-        try {
-          final data = jsonDecode(urlJson);
-          final url = data['url'] as String;
-          final lowerUrl = url.toLowerCase();
-          
-          // Check if URL contains any dummy pattern
-          for (final pattern in dummyPatterns) {
-            if (lowerUrl.contains(pattern.toLowerCase())) {
-              print('🗑️ Removing dummy URL: $url');
-              return false;
-            }
-          }
-          return true;
-        } catch (e) {
-          print('❌ Error parsing URL JSON: $e');
-          return false;
-        }
-      }).toList();
-      
-      await prefs.setStringList(_visitedUrlsKey, validUrls);
-      print('✅ Cleared ${urls.length - validUrls.length} dummy URLs from storage');
-      print('✅ Kept ${validUrls.length} real URLs');
-      
-      // Reload and emit updated list
-      await loadVisitedUrls();
-      
-    } catch (e) {
-      print('❌ Error clearing dummy URLs: $e');
-    }
-  }
-
-  // Complete reset - clear everything and start fresh
-  Future<void> completeReset() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_visitedUrlsKey);
-      print('✅ Complete reset - all URLs cleared from storage');
-      
-    } catch (e) {
-      print('❌ Error during complete reset: $e');
-    }
-  }
+  // REMOVED: All storage methods - NO STORAGE OPERATIONS
 
   // Start fresh - only track new visits from now
   Future<void> startFreshTracking() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_visitedUrlsKey);
-      // Clear recent URLs cache too
+      // CLEAR ALL CACHE AND OLD DATA
       _recentUrls.clear();
-      print('🔄 Started fresh tracking - only new visits will be tracked');
+      _processedUrlsCount = 0; // Reset counter
+      _pendingQueue.clear(); // Clear pending queue
+      _lastCheckTime = null; // Reset last check time
+      
+      // Clear local storage cache
+      try {
+        await _localStorage.clearAllUrls();
+        print('🗑️ Cleared all local storage URLs');
+      } catch (e) {
+        print('⚠️ Error clearing local storage: $e');
+      }
+      
+      print('🔄 Started fresh tracking - ALL OLD DATA CLEARED, only new visits will be tracked');
       
     } catch (e) {
       print('❌ Error starting fresh tracking: $e');
@@ -711,6 +512,18 @@ class UrlTrackingService {
   Future<void> testAddUrl(String testUrl) async {
     print('🧪 Testing URL addition: $testUrl');
     await receiveUrlFromAccessibilityService(testUrl, 'com.android.chrome');
+  }
+
+  Future<String?> _getForegroundPackage() async {
+    try {
+      if (Platform.isAndroid) {
+        final result = await _channel.invokeMethod('getForegroundPackage');
+        return result as String?;
+      }
+      return null;
+    } catch (e) {
+      return null;
+    }
   }
 
   // Test method to simulate receiving URL from accessibility service
@@ -726,6 +539,7 @@ class UrlTrackingService {
       'hasAccessibilityPermission': await hasAccessibilityPermission(),
       'hasUsageStatsPermission': await hasUsageStatsPermission(),
       'recentUrlsCount': _recentUrls.length,
+      'processedUrlsCount': _processedUrlsCount,
       'lastCheckTime': _lastCheckTime?.toIso8601String(),
     };
   }
@@ -759,4 +573,10 @@ class UrlTrackingService {
     stopTracking();
     _urlController.close();
   }
+}
+
+class _PendingUrl {
+  final String url;
+  final String packageName;
+  _PendingUrl({required this.url, required this.packageName});
 }

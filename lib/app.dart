@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:content_control/features/url_tracking/bloc/url_tracking_bloc.dart';
 import 'package:content_control/features/url_tracking/bloc/url_tracking_event.dart';
-import 'services/local_storage_service.dart';
 import 'package:content_control/features/url_tracking/services/url_tracking_service.dart';
 import 'screens/home_screen.dart';
 
@@ -20,7 +19,6 @@ class ContentControlApp extends StatelessWidget {
       providers: [
         BlocProvider<UrlTrackingBloc>(
           create: (context) => UrlTrackingBloc(
-            storageService: LocalStorageService(),
             urlTrackingService: UrlTrackingService(),
           )..add(const LoadVisitedUrls()),
         ),

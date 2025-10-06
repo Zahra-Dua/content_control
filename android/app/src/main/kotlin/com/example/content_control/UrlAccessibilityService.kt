@@ -7,17 +7,137 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.flutter.plugin.common.MethodChannel
+import android.os.Handler
+import android.os.Looper
+import android.app.usage.UsageStatsManager
+import android.content.Context
 
 class UrlAccessibilityService : AccessibilityService() {
     
     companion object {
         private const val TAG = "UrlAccessibilityService"
         private var methodChannel: MethodChannel? = null
+        private val pendingEvents = mutableListOf<Map<String, Any>>()
+        private var serviceInstance: UrlAccessibilityService? = null
+        private val restrictedUntilMsByPackage = mutableMapOf<String, Long>()
+        private val lastEnforcedAtMsByPackage = mutableMapOf<String, Long>()
+        private var globalRestrictedUntilMs: Long = 0L
+        private var lastGlobalEnforcedAtMs: Long = 0L
         
         fun setMethodChannel(channel: MethodChannel) {
             methodChannel = channel
+            flushPending()
+        }
+
+        // Allow other services (e.g., VPN) to emit URLs to Flutter safely
+        fun emitUrl(url: String, packageName: String) {
+            val event = mapOf(
+                "url" to url,
+                "packageName" to packageName,
+                "timestamp" to System.currentTimeMillis()
+            )
+            if (methodChannel == null) {
+                Log.e(TAG, "MethodChannel null in emitUrl; queueing")
+                pendingEvents.add(event)
+                return
+            }
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    methodChannel?.invokeMethod("onUrlDetected", event)
+                } catch (e: Exception) {
+                    Log.e(TAG, "emitUrl error: ${e.message}")
+                }
+            }
+        }
+
+        private fun flushPending() {
+            if (methodChannel == null) return
+            if (pendingEvents.isEmpty()) return
+            val handler = Handler(Looper.getMainLooper())
+            for (event in pendingEvents) {
+                handler.post {
+                    try {
+                        methodChannel?.invokeMethod("onUrlDetected", event)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error flushing pending event: ${e.message}")
+                    }
+                }
+            }
+            pendingEvents.clear()
+            Log.d(TAG, "Flushed pending accessibility URL events to Flutter")
+        }
+
+        // Restrictions (per-app freeze until specific time)
+        fun setAppRestriction(packageName: String, untilMs: Long) {
+            restrictedUntilMsByPackage[packageName] = untilMs
+            Log.d(TAG, "Restriction set for $packageName until $untilMs")
+        }
+
+        fun clearAppRestriction(packageName: String) {
+            restrictedUntilMsByPackage.remove(packageName)
+            Log.d(TAG, "Restriction cleared for $packageName")
+        }
+
+        fun clearAllRestrictions() {
+            restrictedUntilMsByPackage.clear()
+            Log.d(TAG, "All restrictions cleared")
+        }
+
+        fun isRestricted(packageName: String): Boolean {
+            val until = restrictedUntilMsByPackage[packageName] ?: return false
+            val now = System.currentTimeMillis()
+            return now < until
+        }
+
+        fun isGlobalRestricted(): Boolean {
+            val now = System.currentTimeMillis()
+            return globalRestrictedUntilMs > 0 && now < globalRestrictedUntilMs
+        }
+
+        fun setGlobalRestriction(untilMs: Long) {
+            globalRestrictedUntilMs = untilMs
+            Log.d(TAG, "Global restriction set until $untilMs")
+            // Auto-clear after 2 minutes for smoother UX/testing
+            try {
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        clearGlobalRestriction()
+                        // Also clear stored global limit to avoid immediate re-block
+                        serviceInstance?.getSharedPreferences("content_control_prefs", Context.MODE_PRIVATE)
+                            ?.edit()
+                            ?.putInt("global_daily_limit_minutes", 0)
+                            ?.apply()
+                        Log.d(TAG, "Global restriction auto-cleared after 2 minutes")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Auto clear global restriction error: ${e.message}")
+                    }
+                }, 120_000L)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to schedule auto-clear: ${e.message}")
+            }
+        }
+
+        fun clearGlobalRestriction() {
+            globalRestrictedUntilMs = 0L
+            Log.d(TAG, "Global restriction cleared")
+        }
+
+        fun requestLockNow() {
+            try {
+                serviceInstance?.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            } catch (_: Exception) {}
         }
     }
+    
+    // Debounce and stability tracking to ensure only real, currently visited URLs are emitted
+    private var candidateUrl: String? = null
+    private var candidatePackage: String? = null
+    private var stableCount: Int = 0
+    private val lastSentUrlByPackage = mutableMapOf<String, String>()
+    private val lastSentAtMsByPackage = mutableMapOf<String, Long>()
+    private val minSendIntervalMs = 2000L
+    private var lastGlobalCheckedAtMs: Long = 0L
+    private val lastInteractionMsByPackage = mutableMapOf<String, Long>()
     
     init {
         Log.d(TAG, "UrlAccessibilityService constructor called")
@@ -25,11 +145,12 @@ class UrlAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceInstance = this
         Log.d(TAG, "AccessibilityService connected and ready!")
         
         val info = AccessibilityServiceInfo().apply {
-            eventTypes = AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
-                        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                        AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
                         AccessibilityEvent.TYPE_VIEW_FOCUSED or
                         AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                         AccessibilityEvent.TYPE_VIEW_SCROLLED or
@@ -53,7 +174,7 @@ class UrlAccessibilityService : AccessibilityService() {
         Thread {
             while (true) {
                 try {
-                    Thread.sleep(3000) // Check every 3 seconds to reduce false positives
+                    Thread.sleep(1000) // Check every 1 second; stability filter avoids false positives
                     checkCurrentUrl()
                 } catch (e: InterruptedException) {
                     break
@@ -73,21 +194,83 @@ class UrlAccessibilityService : AccessibilityService() {
                 
                 if (packageName != null && isBrowserPackage(packageName)) {
                     Log.d(TAG, "Browser detected: $packageName, searching for URL...")
+                } else {
+                    Log.d(TAG, "Package not recognized as browser: $packageName — attempting heuristic extraction")
+                }
+                
+                if (packageName != null && isBrowserPackage(packageName)) {
                     val url = extractUrlFromNode(rootNode)
                     if (url != null && isValidUrl(url)) {
-                        Log.d(TAG, "Periodic check found URL: $url in $packageName")
-                        sendUrlToFlutter(url, packageName)
+                        val lastInt = lastInteractionMsByPackage[packageName] ?: 0L
+                        if (System.currentTimeMillis() - lastInt <= 3000) {
+                            Log.d(TAG, "Periodic check found URL candidate: $url in $packageName (recent interaction)")
+                            considerUrlCandidate(url, packageName)
+                        } else {
+                            Log.d(TAG, "Skipping periodic candidate due to no recent interaction")
+                        }
                     } else {
-                        Log.d(TAG, "No valid URL found in $packageName")
+                        Log.d(TAG, "No valid URL found in window for $packageName")
                     }
-                } else {
-                    Log.d(TAG, "Not a browser app: $packageName")
                 }
             } else {
                 Log.d(TAG, "Root node is null")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error in checkCurrentUrl: ${e.message}")
+        }
+    }
+
+    private fun considerUrlCandidate(url: String, packageName: String) {
+        try {
+            if (!isValidUrl(url)) return
+            if (!isBrowserPackage(packageName)) return
+            val lastInt = lastInteractionMsByPackage[packageName] ?: 0L
+            if (System.currentTimeMillis() - lastInt > 3000) {
+                Log.d(TAG, "Skipping URL candidate (no recent user interaction): $url (pkg=$packageName)")
+                return
+            }
+            if (candidateUrl == url && candidatePackage == packageName) {
+                stableCount++
+            } else {
+                candidateUrl = url
+                candidatePackage = packageName
+                stableCount = 1
+            }
+
+            if (stableCount >= 2) { // require stability across at least two observations
+                val now = System.currentTimeMillis()
+                val lastUrl = lastSentUrlByPackage[packageName]
+                val lastAt = lastSentAtMsByPackage[packageName] ?: 0L
+                if (lastUrl != url || (now - lastAt) >= minSendIntervalMs) {
+                    Log.d(TAG, "Sending stable URL: $url (pkg=$packageName)")
+                    sendUrlToFlutter(url, packageName)
+                    lastSentUrlByPackage[packageName] = url
+                    lastSentAtMsByPackage[packageName] = now
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "considerUrlCandidate error: ${e.message}")
+        }
+    }
+
+    private fun sendBrowserPulse(packageName: String) {
+        try {
+            if (methodChannel == null) return
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    methodChannel?.invokeMethod(
+                        "onBrowserPulse",
+                        mapOf(
+                            "packageName" to packageName,
+                            "timestamp" to System.currentTimeMillis()
+                        )
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error sending browser pulse: ${e.message}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "sendBrowserPulse error: ${e.message}")
         }
     }
     
@@ -127,16 +310,82 @@ class UrlAccessibilityService : AccessibilityService() {
             Log.d(TAG, "Accessibility event: ${accessibilityEvent.eventType}, package: ${accessibilityEvent.packageName}")
             
             when (accessibilityEvent.eventType) {
-                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
                 AccessibilityEvent.TYPE_VIEW_FOCUSED,
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
                 AccessibilityEvent.TYPE_VIEW_SCROLLED,
                 AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                     Log.d(TAG, "Processing event for package: ${accessibilityEvent.packageName}")
+                    checkAndUpdateGlobalRestriction()
+                    if (isGlobalRestricted()) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastGlobalEnforcedAtMs > 1500) {
+                            Log.d(TAG, "Global restriction active — enforcing")
+                            try {
+                                performGlobalAction(GLOBAL_ACTION_HOME)
+                            } catch (_: Exception) {}
+                            lastGlobalEnforcedAtMs = now
+                        }
+                        return
+                    }
+                    val pkg = accessibilityEvent.packageName?.toString()
+                    if (!pkg.isNullOrEmpty() && (accessibilityEvent.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED || accessibilityEvent.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) {
+                        lastInteractionMsByPackage[pkg] = System.currentTimeMillis()
+                    }
+                    if (!pkg.isNullOrEmpty() && isRestricted(pkg)) {
+                        val now = System.currentTimeMillis()
+                        val last = lastEnforcedAtMsByPackage[pkg] ?: 0L
+                        if (now - last > 1500) {
+                            Log.d(TAG, "Restriction active for $pkg — enforcing block")
+                            try {
+                                performGlobalAction(GLOBAL_ACTION_HOME)
+                            } catch (_: Exception) {}
+                            lastEnforcedAtMsByPackage[pkg] = now
+                        }
+                        return
+                    }
                     extractUrlFromEvent(accessibilityEvent)
                 }
             }
+        }
+    }
+
+    private fun checkAndUpdateGlobalRestriction() {
+        try {
+            val now = System.currentTimeMillis()
+            if (now - lastGlobalCheckedAtMs < 10_000) return
+            lastGlobalCheckedAtMs = now
+            val prefs = getSharedPreferences("content_control_prefs", Context.MODE_PRIVATE)
+            val limitMinutes = prefs.getInt("global_daily_limit_minutes", 0)
+            if (limitMinutes <= 0) return
+
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val startOfDay = java.util.Calendar.getInstance().apply {
+                set(java.util.Calendar.HOUR_OF_DAY, 0)
+                set(java.util.Calendar.MINUTE, 0)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val end = System.currentTimeMillis()
+            val usageStats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startOfDay, end)
+            var totalMs = 0L
+            for (stat in usageStats) {
+                totalMs += stat.totalTimeInForeground
+            }
+            val usedMinutes = (totalMs / 60000L).toInt()
+            if (usedMinutes >= limitMinutes && !isGlobalRestricted()) {
+                val cal = java.util.Calendar.getInstance().apply {
+                    set(java.util.Calendar.HOUR_OF_DAY, 24)
+                    set(java.util.Calendar.MINUTE, 0)
+                    set(java.util.Calendar.SECOND, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }
+                setGlobalRestriction(cal.timeInMillis)
+                Log.d(TAG, "Global limit reached ($usedMinutes/$limitMinutes). Restricting until EOD.")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "checkAndUpdateGlobalRestriction error: ${e.message}")
         }
     }
 
@@ -147,46 +396,39 @@ class UrlAccessibilityService : AccessibilityService() {
         if (packageName != null && isBrowserPackage(packageName)) {
             Log.d(TAG, "Browser detected: $packageName, extracting URL...")
             
-            // First try to get URL from event text
-            val eventText = event.text?.joinToString(" ") ?: ""
-            Log.d(TAG, "Event text: $eventText")
-            
-            if (eventText.isNotEmpty()) {
-                val urlFromEvent = extractUrlFromText(eventText)
-                if (urlFromEvent != null && isValidUrl(urlFromEvent)) {
-                    Log.d(TAG, "Found URL in event text: $urlFromEvent")
-                    sendUrlToFlutter(urlFromEvent, packageName)
-                    return
+            // Prefer the source node if it's an address bar; avoid using generic event text
+            val src = event.source
+            if (src != null) {
+                try {
+                    if (isAddressBarNode(src)) {
+                        val t = src.text?.toString() ?: ""
+                        val c = src.contentDescription?.toString() ?: ""
+                        val h = src.hintText?.toString() ?: ""
+                        val candidates = listOf(t, c, h).map { it.trim() }.filter { it.isNotEmpty() }
+                        for (candidate in candidates) {
+                            val extracted = extractUrlFromText(candidate) ?: candidate
+                            if (isValidUrl(extracted)) {
+                                Log.d(TAG, "Found URL candidate in address bar source: $extracted")
+                                considerUrlCandidate(extracted, packageName)
+                                return
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error reading source node: ${e.message}")
                 }
             }
             
-            // Try to get URL from content description
-            val contentDescription = event.contentDescription?.toString() ?: ""
-            Log.d(TAG, "Event content description: $contentDescription")
-            
-            if (contentDescription.isNotEmpty()) {
-                val urlFromDesc = extractUrlFromText(contentDescription)
-                if (urlFromDesc != null && isValidUrl(urlFromDesc)) {
-                    Log.d(TAG, "Found URL in content description: $urlFromDesc")
-                    sendUrlToFlutter(urlFromDesc, packageName)
-                    return
-                }
-            }
-            
-            // Get the root node and search for URL
+            // Strict-only: scan tree but read ONLY from address bar node
             val rootNode = rootInActiveWindow
             if (rootNode != null) {
-                Log.d(TAG, "Searching for URL in accessibility tree...")
                 val url = extractUrlFromNode(rootNode)
-                
                 if (url != null && isValidUrl(url)) {
-                    Log.d(TAG, "Valid URL found in accessibility tree: $url in $packageName")
-                    sendUrlToFlutter(url, packageName)
+                    Log.d(TAG, "Valid URL candidate (address bar only): $url in $packageName")
+                    considerUrlCandidate(url, packageName)
                 } else {
-                    Log.d(TAG, "No valid URL found in accessibility tree for $packageName")
+                    sendBrowserPulse(packageName)
                 }
-            } else {
-                Log.d(TAG, "Root node is null for $packageName")
             }
         } else {
             Log.d(TAG, "Not a browser app: $packageName")
@@ -195,94 +437,71 @@ class UrlAccessibilityService : AccessibilityService() {
 
     private fun extractUrlFromNode(node: AccessibilityNodeInfo?): String? {
         if (node == null) return null
-        
-        // Check common URL bar patterns in browsers
-        val url = findUrlInNode(node)
-        if (url != null) {
-            Log.d(TAG, "Found URL in node: $url")
-            return url
-        }
-        
-        // Recursively search child nodes
-        for (i in 0 until node.childCount) {
-            val childUrl = extractUrlFromNode(node.getChild(i))
-            if (childUrl != null) {
-                Log.d(TAG, "Found URL in child node: $childUrl")
-                return childUrl
+
+        // Strict: Only read from the address bar node to avoid top-sites/history tiles
+        val addressBar = findFirstAddressBarNode(node)
+        if (addressBar != null) {
+            val text = addressBar.text?.toString() ?: ""
+            val contentDesc = addressBar.contentDescription?.toString() ?: ""
+            val hintText = addressBar.hintText?.toString() ?: ""
+
+            val candidates = listOf(text, contentDesc, hintText).map { it.trim() }.filter { it.isNotEmpty() }
+            for (candidate in candidates) {
+                if (isValidUrl(candidate)) {
+                    Log.d(TAG, "Address bar URL: $candidate")
+                    return candidate
+                }
+                val extracted = extractUrlFromText(candidate)
+                if (extracted != null && isValidUrl(extracted)) {
+                    Log.d(TAG, "Address bar extracted URL: $extracted")
+                    return extracted
+                }
             }
         }
-        
+
+        // Heuristic: scan visible text nodes for http/https/www patterns
+        val textBuf = StringBuilder()
+        fun collectText(n: AccessibilityNodeInfo?) {
+            if (n == null) return
+            val t = n.text?.toString()
+            if (!t.isNullOrBlank()) textBuf.append(' ').append(t)
+            for (i in 0 until n.childCount) collectText(n.getChild(i))
+        }
+        collectText(node)
+        val heuristic = extractUrlFromText(textBuf.toString())
+        if (heuristic != null && isValidUrl(heuristic)) {
+            Log.d(TAG, "Heuristic extracted URL: $heuristic")
+            return heuristic
+        }
+
         return null
     }
 
-    private fun findUrlInNode(node: AccessibilityNodeInfo): String? {
-        val text = node.text?.toString() ?: ""
-        val contentDesc = node.contentDescription?.toString() ?: ""
-        val hintText = node.hintText?.toString() ?: ""
-        val className = node.className?.toString() ?: ""
-        val viewId = node.viewIdResourceName?.toString() ?: ""
-        
-        Log.d(TAG, "Checking node - Text: '$text', ContentDesc: '$contentDesc', Hint: '$hintText', Class: '$className', ViewId: '$viewId'")
-        
-        // Check for URL in text
-        if (text.isNotEmpty()) {
-            if (isValidUrl(text)) {
-                Log.d(TAG, "Found valid URL in text: $text")
-                return text
-            }
-            val urlFromText = extractUrlFromText(text)
-            if (urlFromText != null) {
-                Log.d(TAG, "Extracted URL from text: $urlFromText")
-                return urlFromText
-            }
+    private fun isProbablyUrl(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (t.contains(' ')) return false
+        val invalidSchemes = listOf(
+            "chrome://", "about:", "file://", "data:", "javascript:", "mailto:",
+            "tel:", "sms:", "content://", "android-app://", "intent://", "market://", "play://"
+        )
+        for (s in invalidSchemes) {
+            if (t.startsWith(s, ignoreCase = true) || t.contains(s, ignoreCase = true)) return false
         }
-        
-        // Check for content description (common in address bars)
-        if (contentDesc.isNotEmpty()) {
-            if (isValidUrl(contentDesc)) {
-                Log.d(TAG, "Found valid URL in content description: $contentDesc")
-                return contentDesc
-            }
-            val urlFromDesc = extractUrlFromText(contentDesc)
-            if (urlFromDesc != null) {
-                Log.d(TAG, "Extracted URL from content description: $urlFromDesc")
-                return urlFromDesc
-            }
+        val httpPattern = Regex("^https?://[^\\s]+$", RegexOption.IGNORE_CASE)
+        val wwwPattern = Regex("^www\\.[^\\s]+$", RegexOption.IGNORE_CASE)
+        val schemelessPattern = Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/[^\\s]*)?$", RegexOption.IGNORE_CASE)
+        return httpPattern.matches(t) || wwwPattern.matches(t) || schemelessPattern.matches(t)
+    }
+
+    private fun findFirstAddressBarNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (isAddressBarNode(node)) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i)
+            val res = findFirstAddressBarNode(child)
+            if (res != null) return res
         }
-        
-        // Check for hint text
-        if (hintText.isNotEmpty()) {
-            if (isValidUrl(hintText)) {
-                Log.d(TAG, "Found valid URL in hint text: $hintText")
-                return hintText
-            }
-            val urlFromHint = extractUrlFromText(hintText)
-            if (urlFromHint != null) {
-                Log.d(TAG, "Extracted URL from hint text: $urlFromHint")
-                return urlFromHint
-            }
-        }
-        
-        // Check if this node looks like an address bar
-        if (isAddressBarNode(node)) {
-            Log.d(TAG, "Node appears to be address bar")
-            // Try to get text from editable fields
-            if (node.isEditable && text.isNotEmpty()) {
-                Log.d(TAG, "Editable address bar with text: $text")
-                return text
-            }
-        }
-        
-        // More aggressive URL detection - check for any text that looks like a URL
-        val allText = "$text $contentDesc $hintText"
-        if (allText.isNotEmpty()) {
-            val urlFromAll = extractUrlFromText(allText)
-            if (urlFromAll != null) {
-                Log.d(TAG, "Found URL in combined text: $urlFromAll")
-                return urlFromAll
-            }
-        }
-        
         return null
     }
 
@@ -291,6 +510,7 @@ class UrlAccessibilityService : AccessibilityService() {
         val text = node.text?.toString() ?: ""
         val contentDesc = node.contentDescription?.toString() ?: ""
         val viewId = node.viewIdResourceName?.toString() ?: ""
+        val looksLikeUrl = isProbablyUrl(text)
         
         // Only consider nodes that are clearly address bars in browsers
         val isAddressBar = (
@@ -301,30 +521,29 @@ class UrlAccessibilityService : AccessibilityService() {
               viewId.contains("location_bar", ignoreCase = true) ||
               viewId.contains("omnibox", ignoreCase = true)) &&
              text.isNotEmpty() &&
-             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
+             looksLikeUrl) ||
             
             // Firefox patterns
             (className.contains("AutoCompleteEditText", ignoreCase = true) && 
              viewId.contains("url_bar", ignoreCase = true) &&
              text.isNotEmpty() &&
-             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
+             looksLikeUrl) ||
             
             // Edge patterns
             (className.contains("UrlBar", ignoreCase = true) &&
              text.isNotEmpty() &&
-             (text.contains("http://") || text.contains("https://") || text.contains("www."))) ||
+             looksLikeUrl) ||
             
             // Samsung Browser patterns
             (viewId.contains("url_input", ignoreCase = true) && 
              className.contains("EditText", ignoreCase = true) &&
              text.isNotEmpty() &&
-             (text.contains("http://") || text.contains("https://") || text.contains("www.")))
+             looksLikeUrl)
         )
         
         // Additional check: if it's an editable field that contains a real URL
         val isEditableWithRealUrl = node.isEditable && text.isNotEmpty() && 
-            (text.contains("http://") || text.contains("https://") || 
-             (text.contains("www.") && text.contains("."))) &&
+            looksLikeUrl &&
             !text.contains("chrome://") &&
             !text.contains("about:") &&
             !text.contains("file://") &&
@@ -367,8 +586,9 @@ class UrlAccessibilityService : AccessibilityService() {
         
         // Clean the text first
         val cleanText = text.trim()
+        if (cleanText.contains(" ")) return false
         
-        // Reject dummy/placeholder URLs and internal browser URLs
+        // Reject placeholder texts and internal browser URLs (do not block real domains)
         val invalidPatterns = listOf(
             "Browser Activity Detected",
             "Browser Activity",
@@ -396,39 +616,13 @@ class UrlAccessibilityService : AccessibilityService() {
             "intent://",
             "market://",
             "play://",
-            "facebook.com",
-            "youtube.com",
-            "gmail.com",
-            "google.com",
             "Search",
             "Search Google",
             "Enter search term",
             "Type to search",
             "Address bar",
             "URL bar",
-            "Location bar",
-            "step.org.pk",
-            "www.step.org.pk",
-            "example.com",
-            "test.com",
-            "demo.com",
-            "sample.com",
-            "placeholder.com",
-            "dummy.com",
-            "fake.com",
-            "mock.com",
-            "temp.com",
-            "temporary.com",
-            "default.com",
-            "browser.com",
-            "newtab.com",
-            "homepage.com",
-            "wikipedia.org",
-            "accuweather.com",
-            "merriam-webster.com",
-            "en.wikipedia.org",
-            "www.accuweather.com",
-            "www.merriam-webster.com"
+            "Location bar"
         )
         
         val lowerText = cleanText.lowercase()
@@ -442,47 +636,27 @@ class UrlAccessibilityService : AccessibilityService() {
         // Only accept real web URLs with proper domain structure
         val validPatterns = listOf(
             "^https?://[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*",  // http/https with domain
-            "^www\\.[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*"      // www with domain
+            "^www\\.[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}.*",     // www with domain
+            "^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/[^\\s]*)?$"   // scheme-less domain with optional path
         )
         
         val isValid = validPatterns.any { pattern ->
             cleanText.matches(Regex(pattern, RegexOption.IGNORE_CASE))
         }
         
-        // Additional validation: must contain a real domain and not be dummy
+        // Additional validation: must contain a real domain and not be internal scheme
         if (isValid) {
             val hasRealDomain = cleanText.contains(".") && 
                                !cleanText.contains("chrome://") &&
                                !cleanText.contains("about:") &&
                                !cleanText.contains("file://") &&
-                               !cleanText.contains("data:") &&
-                               !cleanText.contains("step.org.pk") &&
-                               !cleanText.contains("example.com") &&
-                               !cleanText.contains("test.com") &&
-                               !cleanText.contains("demo.com") &&
-                               !cleanText.contains("sample.com") &&
-                               !cleanText.contains("placeholder.com") &&
-                               !cleanText.contains("dummy.com") &&
-                               !cleanText.contains("fake.com") &&
-                               !cleanText.contains("mock.com") &&
-                               !cleanText.contains("temp.com") &&
-                               !cleanText.contains("temporary.com") &&
-                               !cleanText.contains("default.com") &&
-                               !cleanText.contains("browser.com") &&
-                               !cleanText.contains("newtab.com") &&
-                               !cleanText.contains("homepage.com") &&
-                               !cleanText.contains("wikipedia.org") &&
-                               !cleanText.contains("accuweather.com") &&
-                               !cleanText.contains("merriam-webster.com") &&
-                               !cleanText.contains("en.wikipedia.org") &&
-                               !cleanText.contains("www.accuweather.com") &&
-                               !cleanText.contains("www.merriam-webster.com")
+                               !cleanText.contains("data:")
             
             if (hasRealDomain) {
                 Log.d(TAG, "Valid URL detected: $cleanText")
                 return true
             } else {
-                Log.d(TAG, "Rejected dummy/placeholder URL: $cleanText")
+                Log.d(TAG, "Rejected internal/placeholder URL: $cleanText")
             }
         }
         
@@ -493,11 +667,24 @@ class UrlAccessibilityService : AccessibilityService() {
     private fun sendUrlToFlutter(url: String, packageName: String) {
         try {
             Log.d(TAG, "Sending URL to Flutter: $url from $packageName")
-            methodChannel?.invokeMethod("onUrlDetected", mapOf(
-                "url" to url,
-                "packageName" to packageName,
-                "timestamp" to System.currentTimeMillis()
-            ))
+            if (methodChannel == null) {
+                Log.e(TAG, "❌ MethodChannel is null, queueing event for later send")
+                pendingEvents.add(
+                    mapOf(
+                        "url" to url,
+                        "packageName" to packageName,
+                        "timestamp" to System.currentTimeMillis()
+                    )
+                )
+                return
+            }
+            Handler(Looper.getMainLooper()).post {
+                methodChannel?.invokeMethod("onUrlDetected", mapOf(
+                    "url" to url,
+                    "packageName" to packageName,
+                    "timestamp" to System.currentTimeMillis()
+                ))
+            }
             Log.d(TAG, "URL sent successfully to Flutter")
         } catch (e: Exception) {
             Log.e(TAG, "Error sending URL to Flutter: ${e.message}")
@@ -511,5 +698,6 @@ class UrlAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         Log.d(TAG, "AccessibilityService destroyed")
+        serviceInstance = null
     }
 }

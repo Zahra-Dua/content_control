@@ -1,31 +1,28 @@
 class AppUsageStats {
   final String packageName;
   final String appName;
-  final int totalTimeInForeground; // in milliseconds
-  final int lastTimeUsed; // timestamp
-  final int launchCount; // number of times app was opened
-  final int firstTimeStamp; // timestamp when usage started
-  final int lastTimeStamp; // timestamp when usage ended
+  final Duration foregroundTime;
+  final DateTime lastTimeUsed;
+  final int launchCount;
+  final String? iconPath;
 
   AppUsageStats({
     required this.packageName,
     required this.appName,
-    required this.totalTimeInForeground,
+    required this.foregroundTime,
     required this.lastTimeUsed,
     required this.launchCount,
-    required this.firstTimeStamp,
-    required this.lastTimeStamp,
+    this.iconPath,
   });
 
   factory AppUsageStats.fromMap(Map<String, dynamic> map) {
     return AppUsageStats(
       packageName: map['packageName'] ?? '',
       appName: map['appName'] ?? '',
-      totalTimeInForeground: map['totalTimeInForeground'] ?? 0,
-      lastTimeUsed: map['lastTimeUsed'] ?? 0,
+      foregroundTime: Duration(milliseconds: map['foregroundTime'] ?? 0),
+      lastTimeUsed: DateTime.fromMillisecondsSinceEpoch(map['lastTimeUsed'] ?? 0),
       launchCount: map['launchCount'] ?? 0,
-      firstTimeStamp: map['firstTimeStamp'] ?? 0,
-      lastTimeStamp: map['lastTimeStamp'] ?? 0,
+      iconPath: map['iconPath'],
     );
   }
 
@@ -33,111 +30,67 @@ class AppUsageStats {
     return {
       'packageName': packageName,
       'appName': appName,
-      'totalTimeInForeground': totalTimeInForeground,
-      'lastTimeUsed': lastTimeUsed,
+      'foregroundTime': foregroundTime.inMilliseconds,
+      'lastTimeUsed': lastTimeUsed.millisecondsSinceEpoch,
       'launchCount': launchCount,
-      'firstTimeStamp': firstTimeStamp,
-      'lastTimeStamp': lastTimeStamp,
+      'iconPath': iconPath,
     };
   }
 
-  // Helper methods for formatting
-  String get formattedTime {
-    final hours = totalTimeInForeground ~/ (1000 * 60 * 60);
-    final minutes = (totalTimeInForeground % (1000 * 60 * 60)) ~/ (1000 * 60);
-    final seconds = (totalTimeInForeground % (1000 * 60)) ~/ 1000;
-    
+  /// Get formatted usage time (e.g., "2h 15m", "45m", "30s")
+  String get formattedUsageTime {
+    final hours = foregroundTime.inHours;
+    final minutes = foregroundTime.inMinutes % 60;
+    final seconds = foregroundTime.inSeconds % 60;
+
     if (hours > 0) {
       return '${hours}h ${minutes}m';
     } else if (minutes > 0) {
-      return '${minutes}m ${seconds}s';
+      return '${minutes}m';
     } else {
       return '${seconds}s';
     }
   }
 
+  /// Get formatted last used time (e.g., "2 hours ago", "Yesterday")
   String get formattedLastUsed {
-    if (lastTimeUsed == 0) return 'Never used';
-    
     final now = DateTime.now();
-    final lastUsed = DateTime.fromMillisecondsSinceEpoch(lastTimeUsed);
-    final difference = now.difference(lastUsed);
-    
+    final difference = now.difference(lastTimeUsed);
+
     if (difference.inDays > 0) {
-      return '${difference.inDays} days ago';
+      return '${difference.inDays} day${difference.inDays > 1 ? 's' : ''} ago';
     } else if (difference.inHours > 0) {
-      return '${difference.inHours} hours ago';
+      return '${difference.inHours} hour${difference.inHours > 1 ? 's' : ''} ago';
     } else if (difference.inMinutes > 0) {
-      return '${difference.inMinutes} minutes ago';
+      return '${difference.inMinutes} minute${difference.inMinutes > 1 ? 's' : ''} ago';
     } else {
       return 'Just now';
     }
   }
 
-  String get formattedLaunchCount {
-    if (launchCount == 0) return 'Never opened';
-    if (launchCount == 1) return 'Opened once';
-    return 'Opened $launchCount times';
+  /// Get usage percentage of total time
+  double getUsagePercentage(Duration totalTime) {
+    if (totalTime.inMilliseconds == 0) return 0.0;
+    return (foregroundTime.inMilliseconds / totalTime.inMilliseconds) * 100;
   }
 
-  DateTime get lastUsedDate {
-    return DateTime.fromMillisecondsSinceEpoch(lastTimeUsed);
-  }
-}
-
-class DeviceUsageStats {
-  final int totalScreenTime; // in milliseconds
-  final int totalPhoneUsage; // in milliseconds
-  final DateTime date;
-  final List<AppUsageStats> appUsageStats;
-
-  DeviceUsageStats({
-    required this.totalScreenTime,
-    required this.totalPhoneUsage,
-    required this.date,
-    required this.appUsageStats,
-  });
-
-  factory DeviceUsageStats.fromMap(Map<String, dynamic> map) {
-    return DeviceUsageStats(
-      totalScreenTime: map['totalScreenTime'] ?? 0,
-      totalPhoneUsage: map['totalPhoneUsage'] ?? 0,
-      date: DateTime.fromMillisecondsSinceEpoch(map['date'] ?? 0),
-      appUsageStats: (map['appUsageStats'] as List<dynamic>?)
-              ?.map((e) => AppUsageStats.fromMap(e as Map<String, dynamic>))
-              .toList() ??
-          [],
-    );
+  /// Check if app was used today
+  bool get wasUsedToday {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final lastUsed = DateTime(lastTimeUsed.year, lastTimeUsed.month, lastTimeUsed.day);
+    return lastUsed.isAtSameMomentAs(today);
   }
 
-  Map<String, dynamic> toMap() {
-    return {
-      'totalScreenTime': totalScreenTime,
-      'totalPhoneUsage': totalPhoneUsage,
-      'date': date.millisecondsSinceEpoch,
-      'appUsageStats': appUsageStats.map((e) => e.toMap()).toList(),
-    };
+  /// Check if app was used this week
+  bool get wasUsedThisWeek {
+    final now = DateTime.now();
+    final weekAgo = now.subtract(const Duration(days: 7));
+    return lastTimeUsed.isAfter(weekAgo);
   }
 
-  String get formattedTotalScreenTime {
-    final hours = totalScreenTime ~/ (1000 * 60 * 60);
-    final minutes = (totalScreenTime % (1000 * 60 * 60)) ~/ (1000 * 60);
-    
-    if (hours > 0) {
-      return '${hours}h ${minutes}m';
-    } else {
-      return '${minutes}m';
-    }
-  }
-
-  String get formattedTotalPhoneUsage {
-    final hours = totalPhoneUsage ~/ (1000 * 60 * 60);
-    final minutes = (totalPhoneUsage % (1000 * 60 * 60)) ~/ (1000 * 60);
-    
-    if (hours > 0) {
-      return '${hours}h ${minutes}m';
-    } else {
-      return '${minutes}m';
-    }
+  @override
+  String toString() {
+    return 'AppUsageStats(packageName: $packageName, appName: $appName, foregroundTime: $formattedUsageTime, launchCount: $launchCount)';
   }
 }

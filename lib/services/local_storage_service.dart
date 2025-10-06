@@ -4,6 +4,96 @@ import 'package:content_control/features/url_tracking/models/visited_url.dart';
 
 class LocalStorageService {
   static const String _visitedUrlsKey = 'visited_urls';
+  static const String _appLimitsKey = 'app_daily_limits';
+  static const String _globalLimitKey = 'global_daily_limit';
+
+  Future<void> setAppDailyLimit(String packageName, int minutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, dynamic> limits = _readJsonMap(prefs.getString(_appLimitsKey));
+    limits[packageName] = {
+      'dailyLimitMinutes': minutes,
+      'usedMinutes': 0,
+      'lastReset': DateTime.now().toIso8601String(),
+    };
+    await prefs.setString(_appLimitsKey, jsonEncode(limits));
+  }
+
+  Future<Map<String, dynamic>> getAppDailyLimits() async {
+    final prefs = await SharedPreferences.getInstance();
+    return _readJsonMap(prefs.getString(_appLimitsKey));
+  }
+
+  Future<void> updateAppUsage(String packageName, int usedMinutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, dynamic> limits = _readJsonMap(prefs.getString(_appLimitsKey));
+    if (limits.containsKey(packageName)) {
+      final item = Map<String, dynamic>.from(limits[packageName]);
+      item['usedMinutes'] = usedMinutes;
+      item['lastReset'] = item['lastReset'] ?? DateTime.now().toIso8601String();
+      limits[packageName] = item;
+      await prefs.setString(_appLimitsKey, jsonEncode(limits));
+    }
+  }
+
+  Future<void> resetDailyIfNeeded() async {
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, dynamic> limits = _readJsonMap(prefs.getString(_appLimitsKey));
+    bool changed = false;
+    final now = DateTime.now();
+    limits.forEach((pkg, data) {
+      final item = Map<String, dynamic>.from(data);
+      final lastResetIso = item['lastReset'] as String?;
+      final lastReset = lastResetIso != null ? DateTime.tryParse(lastResetIso) : null;
+      if (lastReset == null || lastReset.day != now.day || lastReset.month != now.month || lastReset.year != now.year) {
+        item['usedMinutes'] = 0;
+        item['lastReset'] = now.toIso8601String();
+        limits[pkg] = item;
+        changed = true;
+      }
+    });
+    if (changed) {
+      await prefs.setString(_appLimitsKey, jsonEncode(limits));
+    }
+  }
+
+  Future<void> setGlobalDailyLimitMinutes(int minutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    final now = DateTime.now();
+    final data = {
+      'dailyLimitMinutes': minutes,
+      'usedMinutes': 0,
+      'lastReset': now.toIso8601String(),
+    };
+    await prefs.setString(_globalLimitKey, jsonEncode(data));
+  }
+
+  Future<Map<String, dynamic>> getGlobalDailyLimit() async {
+    final prefs = await SharedPreferences.getInstance();
+    return _readJsonMap(prefs.getString(_globalLimitKey));
+  }
+
+  Future<void> updateGlobalUsedMinutes(int usedMinutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    final data = _readJsonMap(prefs.getString(_globalLimitKey));
+    if (data.isNotEmpty) {
+      data['usedMinutes'] = usedMinutes;
+      if (data['lastReset'] == null) {
+        data['lastReset'] = DateTime.now().toIso8601String();
+      }
+      await prefs.setString(_globalLimitKey, jsonEncode(data));
+    }
+  }
+
+  Map<String, dynamic> _readJsonMap(String? value) {
+    if (value == null || value.isEmpty) return <String, dynamic>{};
+    try {
+      final parsed = jsonDecode(value);
+      if (parsed is Map<String, dynamic>) return parsed;
+      return <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
 
   Future<void> addVisitedUrl(VisitedUrl url) async {
     try {
