@@ -18,7 +18,7 @@ class UrlAccessibilityService : AccessibilityService() {
         private const val TAG = "UrlAccessibilityService"
         private var methodChannel: MethodChannel? = null
         private val pendingEvents = mutableListOf<Map<String, Any>>()
-        private var serviceInstance: UrlAccessibilityService? = null
+        var serviceInstance: UrlAccessibilityService? = null
         private val restrictedUntilMsByPackage = mutableMapOf<String, Long>()
         private val lastEnforcedAtMsByPackage = mutableMapOf<String, Long>()
         private var globalRestrictedUntilMs: Long = 0L
@@ -70,7 +70,8 @@ class UrlAccessibilityService : AccessibilityService() {
         // Restrictions (per-app freeze until specific time)
         fun setAppRestriction(packageName: String, untilMs: Long) {
             restrictedUntilMsByPackage[packageName] = untilMs
-            Log.d(TAG, "Restriction set for $packageName until $untilMs")
+            val untilDate = java.util.Date(untilMs)
+            Log.d(TAG, "🔒 RESTRICTION SET for $packageName until ${untilDate} (${untilMs}ms)")
         }
 
         fun clearAppRestriction(packageName: String) {
@@ -81,6 +82,19 @@ class UrlAccessibilityService : AccessibilityService() {
         fun clearAllRestrictions() {
             restrictedUntilMsByPackage.clear()
             Log.d(TAG, "All restrictions cleared")
+        }
+
+        fun checkAppRestrictionImmediately(packageName: String) {
+            try {
+                // Check if app has reached its limit by calling Flutter
+                Handler(Looper.getMainLooper()).post {
+                    methodChannel?.invokeMethod("checkAppRestrictionImmediately", mapOf(
+                        "packageName" to packageName
+                    ))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error checking app restriction immediately: ${e.message}")
+            }
         }
 
         fun isRestricted(packageName: String): Boolean {
@@ -317,30 +331,41 @@ class UrlAccessibilityService : AccessibilityService() {
                 AccessibilityEvent.TYPE_VIEW_SCROLLED,
                 AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                     Log.d(TAG, "Processing event for package: ${accessibilityEvent.packageName}")
-                    checkAndUpdateGlobalRestriction()
-                    if (isGlobalRestricted()) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastGlobalEnforcedAtMs > 1500) {
-                            Log.d(TAG, "Global restriction active — enforcing")
-                            try {
-                                performGlobalAction(GLOBAL_ACTION_HOME)
-                            } catch (_: Exception) {}
-                            lastGlobalEnforcedAtMs = now
-                        }
-                        return
-                    }
+                    // DISABLED: Global restriction check
+                    // checkAndUpdateGlobalRestriction()
+                    // if (isGlobalRestricted()) {
+                    //     val now = System.currentTimeMillis()
+                    //     if (now - lastGlobalEnforcedAtMs > 1500) {
+                    //         Log.d(TAG, "Global restriction active — enforcing")
+                    //         try {
+                    //             performGlobalAction(GLOBAL_ACTION_HOME)
+                    //         } catch (_: Exception) {}
+                    //         lastGlobalEnforcedAtMs = now
+                    //     }
+                    //     return
+                    // }
                     val pkg = accessibilityEvent.packageName?.toString()
                     if (!pkg.isNullOrEmpty() && (accessibilityEvent.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED || accessibilityEvent.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) {
                         lastInteractionMsByPackage[pkg] = System.currentTimeMillis()
+                        
+                        // Check if this app should be restricted immediately on any interaction
+                        checkAppRestrictionImmediately(pkg)
                     }
                     if (!pkg.isNullOrEmpty() && isRestricted(pkg)) {
                         val now = System.currentTimeMillis()
                         val last = lastEnforcedAtMsByPackage[pkg] ?: 0L
-                        if (now - last > 1500) {
-                            Log.d(TAG, "Restriction active for $pkg — enforcing block")
+                        if (now - last > 500) { // Reduced to 500ms for even faster response
+                            Log.d(TAG, "🔒 RESTRICTION ACTIVE for $pkg — enforcing block (${(now - last)}ms since last)")
                             try {
-                                performGlobalAction(GLOBAL_ACTION_HOME)
-                            } catch (_: Exception) {}
+                                // Send multiple home actions for better enforcement
+                                for (i in 1..3) {
+                                    performGlobalAction(GLOBAL_ACTION_HOME)
+                                    Thread.sleep(100) // Small delay between actions
+                                }
+                                Log.d(TAG, "✅ Successfully sent multiple HOME actions for restricted app: $pkg")
+                            } catch (e: Exception) {
+                                Log.e(TAG, "❌ Failed to send HOME action for $pkg: ${e.message}")
+                            }
                             lastEnforcedAtMsByPackage[pkg] = now
                         }
                         return

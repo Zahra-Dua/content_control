@@ -2,8 +2,8 @@ import 'dart:async';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'url_tracking_event.dart';
 import 'url_tracking_state.dart';
-import '../models/visited_url.dart';
-import '../services/url_tracking_service.dart';
+import '../../data/models/visited_url.dart';
+import '../../data/datasources/url_tracking_service.dart';
 
 class UrlTrackingBloc extends Bloc<UrlTrackingEvent, UrlTrackingState> {
   final UrlTrackingService _urlTrackingService;

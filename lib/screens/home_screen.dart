@@ -1,15 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:content_control/features/url_tracking/bloc/url_tracking_bloc.dart';
-import 'package:content_control/features/url_tracking/bloc/url_tracking_event.dart';
-import 'package:content_control/features/url_tracking/bloc/url_tracking_state.dart';
-import 'package:content_control/features/url_tracking/models/visited_url.dart';
-import '../features/url_tracking/widgets/url_list_item.dart';
-import '../widgets/permission_dialog.dart';
-import 'package:content_control/features/url_tracking/services/url_tracking_service.dart';
-import 'app_list_screen.dart';
-import 'digital_wellbeing_screen.dart';
+import 'package:content_control/features/url_tracking/presentation/bloc/url_tracking_bloc.dart';
+import 'package:content_control/features/url_tracking/presentation/bloc/url_tracking_event.dart';
+import 'package:content_control/features/url_tracking/presentation/bloc/url_tracking_state.dart';
+import 'package:content_control/features/url_tracking/data/models/visited_url.dart';
+import '../features/url_tracking/presentation/widgets/url_list_item.dart';
+import '../core/presentation/widgets/permission_dialog.dart';
+import 'package:content_control/features/url_tracking/data/datasources/url_tracking_service.dart';
+import '../features/app_limits/presentation/pages/app_list_screen.dart';
+import '../features/app_limits/presentation/pages/digital_wellbeing_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import '../models/visited_url.dart';
+import '../../data/models/visited_url.dart';
 
 class UrlListItem extends StatelessWidget {
   final VisitedUrl url;

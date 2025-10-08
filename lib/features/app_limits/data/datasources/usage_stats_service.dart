@@ -62,12 +62,13 @@ class UsageStatsService {
       // Global total
       final totalUsed = stats.fold<int>(0, (total, s) => total + s.foregroundTime.inMinutes);
       await _localStorage.updateGlobalUsedMinutes(totalUsed);
-      final global = await _localStorage.getGlobalDailyLimit();
-      final globalLimit = (global['dailyLimitMinutes'] ?? 0) as int;
-      if (globalLimit > 0 && totalUsed >= globalLimit) {
-        final endOfDay = DateTime(now.year, now.month, now.day).add(const Duration(days: 1));
-        await setGlobalRestriction(endOfDay);
-      }
+      // DISABLED: Global restriction enforcement
+      // final global = await _localStorage.getGlobalDailyLimit();
+      // final globalLimit = (global?['dailyLimitMinutes'] ?? 0) as int;
+      // if (globalLimit > 0 && totalUsed >= globalLimit) {
+      //   final endOfDay = DateTime(now.year, now.month, now.day).add(const Duration(days: 1));
+      //   await setGlobalRestriction(endOfDay);
+      // }
       for (final s in stats) {
         if (limits.containsKey(s.packageName)) {
           await _localStorage.updateAppUsage(
@@ -185,8 +186,10 @@ class UsageStatsService {
         orElse: () => AppUsageStats(
           packageName: packageName,
           appName: '',
-          foregroundTime: Duration.zero,
+          iconPath: '',
+          totalTimeInForeground: Duration.zero,
           lastTimeUsed: DateTime.now(),
+          foregroundTime: Duration.zero,
           launchCount: 0,
         ),
       );
@@ -233,8 +236,136 @@ class UsageStatsService {
   Future<void> startMonitoring() async {
     try {
       await _channel.invokeMethod('startMonitoring');
+      // Start periodic restriction checking
+      _startRestrictionChecker();
+      // Set up method channel handler for immediate restriction checks
+      _setupMethodChannelHandler();
     } catch (e) {
       print('Error starting monitoring: $e');
+    }
+  }
+
+  /// Set up method channel handler for immediate restriction checks
+  void _setupMethodChannelHandler() {
+    _urlChannel.setMethodCallHandler((call) async {
+      if (call.method == 'checkAppRestrictionImmediately') {
+        final packageName = call.arguments['packageName'] as String?;
+        if (packageName != null) {
+          await checkAppRestrictionImmediately(packageName);
+        }
+      }
+    });
+  }
+
+  /// Start periodic restriction checker
+  void _startRestrictionChecker() {
+    // Check every 1 second for immediate response
+    Timer.periodic(const Duration(seconds: 1), (timer) async {
+      try {
+        await _checkAndEnforceRestrictions();
+      } catch (e) {
+        print('Error in restriction checker: $e');
+      }
+    });
+  }
+
+  /// Check and enforce app restrictions
+  Future<void> _checkAndEnforceRestrictions() async {
+    try {
+      final now = DateTime.now();
+      final startOfDay = DateTime(now.year, now.month, now.day);
+      final stats = await getAppUsageStats(startTime: startOfDay, endTime: now);
+      final limits = await _localStorage.getAppDailyLimits();
+      
+      for (final stat in stats) {
+        if (limits.containsKey(stat.packageName)) {
+          // Update usage in local storage
+          await _localStorage.updateAppUsage(
+            stat.packageName,
+            stat.foregroundTime.inMinutes,
+          );
+          
+          final item = Map<String, dynamic>.from(limits[stat.packageName]);
+          final limit = (item['dailyLimitMinutes'] ?? 0) as int;
+          
+          if (limit > 0 && stat.foregroundTime.inMinutes >= limit) {
+            // Check if restriction is already set
+            final isRestricted = await _urlChannel.invokeMethod('isAppRestricted', {
+              'packageName': stat.packageName,
+            });
+            
+            if (isRestricted != true) {
+              // Set restriction until next day
+              final endOfDay = DateTime(now.year, now.month, now.day).add(const Duration(days: 1));
+              await setAppRestriction(stat.packageName, endOfDay);
+              print('🔒 App ${stat.packageName} restricted until tomorrow due to limit reached (${stat.foregroundTime.inMinutes}min >= ${limit}min)');
+            }
+            
+            // Always try to close the app if it's currently in foreground, regardless of restriction status
+            try {
+              final currentApp = await getCurrentForegroundApp();
+              if (currentApp == stat.packageName) {
+                print('🚫 IMMEDIATELY CLOSING restricted app: $currentApp (${stat.foregroundTime.inMinutes}min >= ${limit}min)');
+                await requestLockNow();
+                // Also try to send home action multiple times for better enforcement
+                await Future.delayed(const Duration(milliseconds: 500));
+                await _urlChannel.invokeMethod('forceCloseApp', {
+                  'packageName': stat.packageName,
+                });
+              }
+            } catch (e) {
+              print('Error closing restricted app: $e');
+            }
+          }
+        }
+      }
+    } catch (e) {
+      print('Error checking restrictions: $e');
+    }
+  }
+
+  /// Check restrictions for a specific app immediately
+  Future<void> checkAppRestrictionImmediately(String packageName) async {
+    try {
+      final now = DateTime.now();
+      final startOfDay = DateTime(now.year, now.month, now.day);
+      final stats = await getAppUsageStats(startTime: startOfDay, endTime: now);
+      final limits = await _localStorage.getAppDailyLimits();
+      
+      final stat = stats.firstWhere(
+        (s) => s.packageName == packageName,
+        orElse: () => AppUsageStats(
+          packageName: packageName,
+          appName: '',
+          iconPath: '',
+          totalTimeInForeground: Duration.zero,
+          lastTimeUsed: DateTime.now(),
+          foregroundTime: Duration.zero,
+          launchCount: 0,
+        ),
+      );
+      
+      if (limits.containsKey(packageName)) {
+        final item = Map<String, dynamic>.from(limits[packageName]);
+        final limit = (item['dailyLimitMinutes'] ?? 0) as int;
+        
+        if (limit > 0 && stat.foregroundTime.inMinutes >= limit) {
+          // Set restriction immediately
+          final endOfDay = DateTime(now.year, now.month, now.day).add(const Duration(days: 1));
+          await setAppRestriction(packageName, endOfDay);
+          print('🔒 IMMEDIATE RESTRICTION: App $packageName restricted (${stat.foregroundTime.inMinutes}min >= ${limit}min)');
+          
+          // Try to close the app immediately
+          try {
+            await requestLockNow();
+            print('🚫 Sent lock command for restricted app: $packageName');
+          } catch (e) {
+            print('Error sending lock command: $e');
+          }
+        }
+      }
+    } catch (e) {
+      print('Error checking immediate restriction for $packageName: $e');
     }
   }
 
@@ -274,6 +405,16 @@ class UsageStatsService {
       await _channel.invokeMethod('stopMonitoring');
     } catch (e) {
       print('Error stopping monitoring: $e');
+    }
+  }
+
+  /// Request immediate lock screen
+  Future<void> requestLockNow() async {
+    try {
+      await _urlChannel.invokeMethod('requestLockNow');
+      print('Lock screen requested');
+    } catch (e) {
+      print('Error requesting lock screen: $e');
     }
   }
 

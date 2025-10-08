@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:content_control/features/url_tracking/models/visited_url.dart';
+import '../../../url_tracking/data/models/visited_url.dart';
 
 class LocalStorageService {
   static const String _visitedUrlsKey = 'visited_urls';
@@ -35,6 +35,35 @@ class LocalStorageService {
     }
   }
 
+  Future<void> clearAppDailyLimit(String packageName) async {
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, dynamic> limits = _readJsonMap(prefs.getString(_appLimitsKey));
+    limits.remove(packageName);
+    await prefs.setString(_appLimitsKey, jsonEncode(limits));
+  }
+
+  Future<void> setGlobalDailyLimit(int minutes) async {
+    final prefs = await SharedPreferences.getInstance();
+    final limit = {
+      'dailyLimitMinutes': minutes,
+      'usedMinutes': 0,
+      'lastReset': DateTime.now().toIso8601String(),
+    };
+    await prefs.setString(_globalLimitKey, jsonEncode(limit));
+  }
+
+  Future<Map<String, dynamic>?> getGlobalDailyLimit() async {
+    final prefs = await SharedPreferences.getInstance();
+    final limitStr = prefs.getString(_globalLimitKey);
+    if (limitStr == null) return null;
+    return _readJsonMap(limitStr);
+  }
+
+  Future<void> clearGlobalDailyLimit() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_globalLimitKey);
+  }
+
   Future<void> resetDailyIfNeeded() async {
     final prefs = await SharedPreferences.getInstance();
     final Map<String, dynamic> limits = _readJsonMap(prefs.getString(_appLimitsKey));
@@ -67,10 +96,6 @@ class LocalStorageService {
     await prefs.setString(_globalLimitKey, jsonEncode(data));
   }
 
-  Future<Map<String, dynamic>> getGlobalDailyLimit() async {
-    final prefs = await SharedPreferences.getInstance();
-    return _readJsonMap(prefs.getString(_globalLimitKey));
-  }
 
   Future<void> updateGlobalUsedMinutes(int usedMinutes) async {
     final prefs = await SharedPreferences.getInstance();

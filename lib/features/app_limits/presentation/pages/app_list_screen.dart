@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
-import '../models/installed_app.dart';
-import '../models/app_usage_stats.dart';
-import '../services/app_list_service.dart';
-import '../services/usage_stats_service.dart';
+import '../../data/models/installed_app.dart';
+import '../../data/models/app_usage_stats.dart';
+import '../../data/datasources/app_list_service.dart';
+import '../../data/datasources/usage_stats_service.dart';
 
 class AppListScreen extends StatefulWidget {
   const AppListScreen({super.key});

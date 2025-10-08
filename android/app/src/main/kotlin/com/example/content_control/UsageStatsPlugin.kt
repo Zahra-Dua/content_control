@@ -99,7 +99,9 @@ class UsageStatsPlugin : FlutterPlugin, MethodCallHandler {
                 
                 if (appStatsMap.containsKey(packageName)) {
                     val existing = appStatsMap[packageName]!!
-                    existing["foregroundTime"] = (existing["foregroundTime"] as Long) + stat.totalTimeInForeground
+                    val newTime = (existing["totalTimeInForeground"] as Long) + stat.totalTimeInForeground
+                    existing["totalTimeInForeground"] = newTime
+                    existing["foregroundTime"] = newTime
                     // Note: launchCount is not available in older Android versions
                     if (stat.lastTimeUsed > (existing["lastTimeUsed"] as Long)) {
                         existing["lastTimeUsed"] = stat.lastTimeUsed
@@ -109,6 +111,7 @@ class UsageStatsPlugin : FlutterPlugin, MethodCallHandler {
                     appStatsMap[packageName] = mutableMapOf<String, Any>(
                         "packageName" to packageName,
                         "appName" to appName,
+                        "totalTimeInForeground" to stat.totalTimeInForeground,
                         "foregroundTime" to stat.totalTimeInForeground,
                         "lastTimeUsed" to stat.lastTimeUsed,
                         "launchCount" to 0, // launchCount not available in older Android versions

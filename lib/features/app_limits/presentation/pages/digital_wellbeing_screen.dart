@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:content_control/services/usage_stats_service.dart';
-import 'package:content_control/services/app_list_service.dart';
-import 'package:content_control/models/app_usage_stats.dart';
-import 'package:content_control/models/installed_app.dart';
-import 'package:content_control/services/local_storage_service.dart';
+import '../../data/datasources/usage_stats_service.dart';
+import '../../data/datasources/app_list_service.dart';
+import '../../data/models/app_usage_stats.dart';
+import '../../data/models/installed_app.dart';
+import '../../data/datasources/local_storage_service.dart';
 
 class DigitalWellbeingScreen extends StatefulWidget {
   const DigitalWellbeingScreen({super.key});
@@ -595,8 +595,8 @@ class _DigitalWellbeingScreenState extends State<DigitalWellbeingScreen> with Ti
   }
 
   Widget _buildAppUsageCard(AppUsageStats app, Duration totalTime) {
-    final percentage = app.getUsagePercentage(totalTime);
     final limit = (_limits[app.packageName]?['dailyLimitMinutes'] ?? 0) as int;
+    final percentage = app.getUsagePercentage(limit);
     final used = app.foregroundTime.inMinutes;
     final reached = limit > 0 && used >= limit;
     

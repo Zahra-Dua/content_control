@@ -1,5 +1,6 @@
 package com.example.content_control
 
+import android.accessibilityservice.AccessibilityService
 import android.app.usage.UsageStats
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -139,6 +140,47 @@ class UrlTrackingPlugin : FlutterPlugin, MethodCallHandler {
                 prefs.edit().putInt("global_daily_limit_minutes", 0).apply()
                 UrlAccessibilityService.clearGlobalRestriction()
                 result.success(true)
+            }
+            "isAppRestricted" -> {
+                val packageName = call.argument<String>("packageName")
+                if (packageName != null) {
+                    val isRestricted = UrlAccessibilityService.isRestricted(packageName)
+                    result.success(isRestricted)
+                } else {
+                    result.error("INVALID_ARGUMENT", "Package name is required", null)
+                }
+            }
+            "checkAppRestrictionImmediately" -> {
+                val packageName = call.argument<String>("packageName")
+                if (packageName != null) {
+                    // This will be handled by the Flutter side
+                    result.success(true)
+                } else {
+                    result.error("INVALID_ARGUMENT", "Package name is required", null)
+                }
+            }
+            "forceCloseApp" -> {
+                val packageName = call.argument<String>("packageName")
+                if (packageName != null) {
+                    try {
+                        // Force close the app by sending multiple home actions
+                        val accessibilityService = UrlAccessibilityService.serviceInstance
+                        if (accessibilityService != null) {
+                            // Send home action multiple times for better enforcement
+                            for (i in 1..3) {
+                                accessibilityService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                                Thread.sleep(200) // Small delay between actions
+                            }
+                            Log.d("UrlTrackingPlugin", "🚫 FORCE CLOSED app: $packageName")
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        Log.e("UrlTrackingPlugin", "Error force closing app: ${e.message}")
+                        result.error("FORCE_CLOSE_ERROR", e.message, null)
+                    }
+                } else {
+                    result.error("INVALID_ARGUMENT", "Package name is required", null)
+                }
             }
             else -> {
                 result.notImplemented()

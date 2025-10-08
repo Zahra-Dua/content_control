@@ -1,5 +1,5 @@
 import 'package:equatable/equatable.dart';
-import '../models/visited_url.dart';
+import '../../data/models/visited_url.dart';
 
 abstract class UrlTrackingEvent extends Equatable {
   const UrlTrackingEvent();
